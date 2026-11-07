@@ -271,6 +271,16 @@
     <button class="ctxbtn" id="ctxBtn" onclick="parseCtx()">Read this &amp; set the fields below</button>
     <div id="ctxOut"></div>
 
+    <!-- Hidden, not deleted.
+         The load case was a way of saying "assume it is held at one end and
+         loaded at the other" because there was no way to point at the part.
+         There is now, and a guessed support silently competing with a placed
+         one is worse than no guess at all, so the control is gone from the
+         panel and picks are required instead. The element stays in the DOM
+         because the request still carries a load_case -- the solver uses it
+         for the span axis and for the direction of a load placed without one
+         -- and every read of it keeps working untouched. -->
+    <div id="loadCaseRow" style="display:none">
     <label>Load case</label>
     <select id="loadCase">
       <option value="cantilever">Cantilever</option>
@@ -281,6 +291,7 @@
       <option value="bending">Pure bending — end moment</option>
       <option value="torque">Torque — twisted through the hub</option>
     </select>
+    </div>
     <!-- Pure bending is NOT the cantilever case under another name, which is
          why it earns its own entry. A tip load puts a moment on the root that
          falls off along the span and drags shear with it; an end couple puts
@@ -295,7 +306,7 @@
          element and a different solver, and this app does not claim them. -->
 
     <div class="row">
-      <div><label>Span axis</label>
+      <div style="display:none"><label>Span axis</label>
         <select id="orientation" title="The part's LONG direction in the image — not the direction the force points. The load is applied across this axis automatically."><option value="horizontal">Horizontal ↔</option><option value="vertical">Vertical ↕</option></select></div>
       <!-- The unit follows the case. A couple is measured in newton-metres
            and a force in newtons, and 200 of one is nothing like 200 of the
@@ -351,6 +362,8 @@
                 title="A spot on the outline, or a whole bore">Point</button>
         <button class="pkShape"    data-s="face"  onclick="setPickShape('face')"
                 title="The whole face under the cursor — flat or curved — out to its edges">Face</button>
+        <button class="pkShape"    data-s="region" onclick="setPickShape('region')"
+                title="Draw an outline on a face and use only that part of it — 3D Solid tab">Region</button>
       </div>
     </div>
     <!-- Load type and direction, SolidWorks-style: pick the kind of load here
@@ -376,8 +389,8 @@
       <div id="pickMagNote" style="font-size:.6rem;color:#737373;margin-top:4px;line-height:1.4"></div>
     </div>
     <div id="pickHint" style="font-size:.62rem;color:#737373;margin:5px 0 0;line-height:1.45">
-      Works on the stress map, the pocketing view and the 3D solid. Anything
-      placed here is used instead of the load case above.
+      Say where the part is held and where the load goes — at least one of
+      each. Works on the stress map, the pocketing view and the 3D solid.
     </div>
     <div id="pickList" style="margin-top:7px"></div>
     <button id="pickClear" class="ctxbtn" style="display:none;margin-top:6px"
@@ -797,9 +810,27 @@ drop.ondragover=e=>{e.preventDefault();drop.style.borderColor='#8a8a8a'};
 drop.ondragleave=()=>drop.style.borderColor='#262626';
 drop.ondrop=e=>{e.preventDefault();drop.style.borderColor='#262626';if(e.dataTransfer.files[0])setFile(e.dataTransfer.files[0])};
 let mesh3d=null;
+/* Everything the last analysis left on screen.
+
+   A new part used to arrive under the previous part's status line, warnings
+   and red banner, which is worse than stale -- a failure message from the
+   file before it reads as a failure of this one. Only the 2D run path
+   cleared the banner, and nothing cleared the rest. */
+function resetResults(){
+  clearError();
+  updateSfWarn(null);
+  updateMeshWarn(null);
+  $('status').textContent = '';
+  const mt = $('metaTop'); if(mt) mt.textContent = '';
+  const co = $('ctxOut'); if(co) co.textContent = '';
+  lastData = null; solid3d = null;
+  if(typeof _proj3d !== 'undefined') _proj3d = null;
+}
+
 function setFile(f){
   fileData=f;$('fname').textContent='📎 '+f.name;$('run').disabled=false;
   mesh3d=null; solid3d=null; $('tab3d').style.display='none';
+  resetResults();
   // Placed supports and loads belong to the part they were placed on.
   //
   // They are stored in that part's own coordinates -- pixels for the flat
@@ -1034,66 +1065,215 @@ const v3={rx:-0.5,ry:0.6,zoom:1,panX:0,panY:0,drag:false,mode:'rot',lx:0,ly:0};
 /* Facets drawn per frame while the mouse is down. Canvas has no z-buffer, so
    every facet costs a sort key and a filled path on every frame — 40,000 of
    them is a still picture, not an interaction. Full detail returns on mouseup. */
-const DRAG_FACET_BUDGET=9000;
+/* While the mouse is down the part is drawn into a SMALLER canvas and scaled
+   up, not from fewer triangles.
+
+   The old code kept every Nth facet under a 9,000 budget. On a 57,000-facet
+   pulley that is one facet in six, and because the triangle list is in no
+   spatial order the survivors are scattered over the whole part -- the solid
+   came apart into confetti for as long as you held the mouse down. Dropping
+   detail is right; dropping *surface* is not. Resolution is the thing that
+   can be given up and put back without the shape ever ceasing to be a shape. */
+const DRAG_PIXEL_SCALE=0.5;
 // Result of /api/analyze3d: the same surface the tessellator draws, but with a
 // von Mises value per vertex. When it's present it replaces the grey preview,
 // so the 3D tab shows the answer rather than just the shape.
 let solid3d=null;
 const BAND3D={critical:'#ff2b2b',high:'#f97316',caution:'#eab308',low:'#22c55e'};
 let _proj3d=null;   // screen positions of the callouts, for hover
+const _colCache=new Map();   // quantised facet colours, see render3d
+
+/* A consistent outward normal for every facet, worked out once per part.
+
+   Back-face culling halves the drawing on a closed solid and changes nothing
+   you can see -- but only if the facet normals agree about which way is out,
+   and a STEP tessellation does NOT promise that. Winding is per-face and
+   arbitrary, which is the same defect that once made selecting a flat face
+   take 1 triangle out of 1468. Culling on raw winding would punch holes
+   instead of saving work.
+
+   So: walk the surface across shared edges, flipping each facet to agree with
+   the one it was reached from, then settle the whole component's sign with
+   the divergence theorem -- the signed volume of a correctly outward-wound
+   closed surface is positive. Edges are keyed on vertex INDEX pairs, not
+   rounded coordinates, which is what makes this affordable at 57,000 facets.
+
+   Returns an Int8Array of +1/-1, or null when the payload is not indexed or
+   is not closed enough to orient, in which case the caller simply does not
+   cull. */
+function facetSign3d(src){
+  if(src._fsign!==undefined) return src._fsign;
+  const tris=src.tris, verts=src.verts;
+  if(!verts||!tris||!tris.length){src._fsign=null; return null}
+  const n=tris.length, NV=verts.length;
+  const edge=new Map(), sign=new Int8Array(n);
+  const key=(a,b)=>(a<b?a:b)*NV+(a<b?b:a);
+  for(let i=0;i<n;i++){
+    const t=tris[i];
+    for(let e=0;e<3;e++){
+      const k=key(t[e],t[(e+1)%3]);
+      const prev=edge.get(k);
+      if(prev===undefined) edge.set(k,i);
+      else if(Array.isArray(prev)) prev.push(i);
+      else edge.set(k,[prev,i]);
+    }
+  }
+  // Two triangles agree about orientation when they traverse their shared
+  // edge in OPPOSITE directions. Same direction means one of them is wound
+  // the other way round and has to be flipped.
+  const dirSame=(ti,tj,a,b)=>{
+    const t=tris[ti];
+    let fwd=false;
+    for(let e=0;e<3;e++) if(t[e]===a&&t[(e+1)%3]===b) fwd=true;
+    const u=tris[tj];
+    let fwd2=false;
+    for(let e=0;e<3;e++) if(u[e]===a&&u[(e+1)%3]===b) fwd2=true;
+    return fwd===fwd2;
+  };
+  const stack=[];
+  for(let seed=0;seed<n;seed++){
+    if(sign[seed]!==0) continue;
+    sign[seed]=1; stack.length=0; stack.push(seed);
+    const comp=[seed];
+    while(stack.length){
+      const i=stack.pop(), t=tris[i];
+      for(let e=0;e<3;e++){
+        const a=t[e], b=t[(e+1)%3], k=key(a,b);
+        const hit=edge.get(k);
+        if(hit===undefined) continue;
+        const nbrs=Array.isArray(hit)?hit:[hit];
+        for(const j of nbrs){
+          if(j===i||sign[j]!==0) continue;
+          sign[j]=dirSame(i,j,a,b)?-sign[i]:sign[i];
+          comp.push(j); stack.push(j);
+        }
+      }
+    }
+    // Settle the component's global sign: six times the enclosed volume is
+    // the sum of p0 . (p1 x p2) over an outward-wound closed surface.
+    let vol=0;
+    for(const i of comp){
+      const t=tris[i], A=verts[t[0]], B=verts[t[1]], C=verts[t[2]];
+      vol+=sign[i]*(A[0]*(B[1]*C[2]-B[2]*C[1])
+                   -A[1]*(B[0]*C[2]-B[2]*C[0])
+                   +A[2]*(B[0]*C[1]-B[1]*C[0]));
+    }
+    if(vol<0) for(const i of comp) sign[i]=-sign[i];
+  }
+  src._fsign=sign;
+  return sign;
+}
+
 function render3d(){
   const src=solid3d||mesh3d; if(!src)return;
   const cv=$('cv3d'),ctx=cv.getContext('2d');
-  const wrap=cv.parentElement; const W=cv.width=wrap.clientWidth,H=cv.height=wrap.clientHeight;
-  ctx.clearRect(0,0,W,H);
-  // Both payloads are indexed now: the solved result always was, and the raw
-  // tessellation became so when curvature-based sizing made it ten times
-  // bigger and repeating every vertex six times stopped being affordable.
-  const verts=src.verts||null;
-  let tris=src.tris; const vn=solid3d?solid3d.vnorm:null;
-  // A curvature-sized tessellation is tens of thousands of facets, and every
-  // one of them is a sort key and a canvas fill on every frame. That is fine
-  // for a still picture and far too slow to drag. While the mouse is down the
-  // part is drawn from a subset -- a rotating solid at half detail is a shape
-  // you can aim, and the full mesh snaps back the moment you let go.
-  if(v3.drag && tris.length>DRAG_FACET_BUDGET){
-    const step=Math.ceil(tris.length/DRAG_FACET_BUDGET);
-    const out=[]; for(let i=0;i<tris.length;i+=step) out.push(tris[i]);
-    tris=out;
+  const wrap=cv.parentElement;
+  const CW=wrap.clientWidth, CH=wrap.clientHeight;
+  let W,H;
+  if(v3.drag&&v3._disp){
+    // Pin the DISPLAYED box to whatever it was at rest and shrink only the
+    // backing store, so the part does not change size when you grab it. The
+    // canvas is sized by CSS caps the rest of the time, so the size it was
+    // showing at has to be remembered rather than recomputed.
+    cv.style.width=v3._disp[0]+'px'; cv.style.height=v3._disp[1]+'px';
+    W=cv.width=Math.max(320,Math.round(CW*DRAG_PIXEL_SCALE));
+    H=cv.height=Math.max(240,Math.round(CH*DRAG_PIXEL_SCALE));
+  }else{
+    cv.style.width=''; cv.style.height='';
+    W=cv.width=CW; H=cv.height=CH;
+    const r=cv.getBoundingClientRect();
+    if(r.width>0) v3._disp=[r.width,r.height];
   }
+  ctx.clearRect(0,0,W,H);
+  const verts=src.verts||null;
+  const tris=src.tris, vn=solid3d?solid3d.vnorm:null;
   const ctr=src.ctr, span=src.span;
   const crx=Math.cos(v3.rx),srx=Math.sin(v3.rx),cry=Math.cos(v3.ry),sry=Math.sin(v3.ry);
   const rot=p=>{let dx=(p[0]-ctr[0])/span,dy=(p[1]-ctr[1])/span,dz=(p[2]-ctr[2])/span;
     let x1=dx*cry+dz*sry, z1=-dx*sry+dz*cry, y2=dy*crx-z1*srx, z2=dy*srx+z1*crx; return[x1,y2,z2];};
   const sc=Math.min(W,H)*0.7*v3.zoom, ox=W/2+v3.panX, oy=H/2+v3.panY;
-  // The solved payload indexes into a vertex array; the raw tessellation stores
-  // three points per triangle. One rotate pass either way, then the same
-  // painter's-algorithm shading.
-  const faces=tris.map((t)=>{
-    const p=verts?[rot(verts[t[0]]),rot(verts[t[1]]),rot(verts[t[2]])]:t.map(rot);
-    const z=(p[0][2]+p[1][2]+p[2][2])/3;
-    const ux=p[1][0]-p[0][0],uy=p[1][1]-p[0][1],uz=p[1][2]-p[0][2],
-          vx=p[2][0]-p[0][0],vy=p[2][1]-p[0][1],vz=p[2][2]-p[0][2];
-    let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const nl=Math.hypot(nx,ny,nz)||1;
-    // Flat-shade each facet at the mean of its three nodal values. Canvas has no
-    // Gouraud fill, and at ~6000 facets each one is a couple of pixels across,
-    // so the banding does not read.
-    const sv=vn?(vn[t[0]]+vn[t[1]]+vn[t[2]])/3:-1;
-    return{p,z,nz:nz/nl,s:sv};});
-  faces.sort((a,b)=>a.z-b.z);
-  for(const f of faces){
-    const sh=0.35+0.65*Math.abs(f.nz*0.85);
+
+  // Rotate each vertex ONCE. An indexed mesh shares every vertex between
+  // about six triangles, so rotating per triangle-corner did the same
+  // arithmetic six times over; at 57,000 facets that alone was most of a
+  // frame.
+  let RX=null,RY=null,RZ=null;
+  if(verts){
+    const m=verts.length;
+    RX=new Float64Array(m); RY=new Float64Array(m); RZ=new Float64Array(m);
+    for(let i=0;i<m;i++){
+      const p=verts[i];
+      const dx=(p[0]-ctr[0])/span, dy=(p[1]-ctr[1])/span, dz=(p[2]-ctr[2])/span;
+      const x1=dx*cry+dz*sry, z1=-dx*sry+dz*cry;
+      RX[i]=x1; RY[i]=dy*crx-z1*srx; RZ[i]=dy*srx+z1*crx;
+    }
+  }
+
+  const sign=verts?facetSign3d(src):null;
+  const n=tris.length;
+  const zs=new Float64Array(n), shade=new Float64Array(n), sval=new Float64Array(n);
+  const keep=new Int32Array(n);
+  let m2=0;
+  for(let i=0;i<n;i++){
+    const t=tris[i];
+    let ax,ay,az,bx,by,bz,cx2,cy2,cz2;
+    if(verts){
+      const i0=t[0],i1=t[1],i2=t[2];
+      ax=RX[i0];ay=RY[i0];az=RZ[i0]; bx=RX[i1];by=RY[i1];bz=RZ[i1];
+      cx2=RX[i2];cy2=RY[i2];cz2=RZ[i2];
+    }else{
+      const p0=rot(t[0]),p1=rot(t[1]),p2=rot(t[2]);
+      ax=p0[0];ay=p0[1];az=p0[2]; bx=p1[0];by=p1[1];bz=p1[2];
+      cx2=p2[0];cy2=p2[1];cz2=p2[2];
+    }
+    const ux=bx-ax,uy=by-ay,uz=bz-az, vx=cx2-ax,vy=cy2-ay,vz=cz2-az;
+    const nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+    const nl=Math.hypot(nx,ny,nz)||1;
+    // Facing away from the camera on a closed solid: never visible, so never
+    // drawn. Only done when the orientation was actually established -- an
+    // unoriented payload draws everything, exactly as before.
+    if(sign&&sign[i]*nz<=0) continue;
+    keep[m2]=i;
+    zs[m2]=(az+bz+cz2)/3;
+    shade[m2]=0.35+0.65*Math.abs(nz/nl*0.85);
+    sval[m2]=vn?(vn[t[0]]+vn[t[1]]+vn[t[2]])/3:-1;
+    m2++;
+  }
+
+  // Painter's algorithm over the survivors: sort an index list rather than an
+  // array of freshly allocated objects.
+  const order=Array.from({length:m2},(_,k)=>k);
+  order.sort((a,b)=>zs[a]-zs[b]);
+  const stroke=!v3.drag;
+  for(const k of order){
+    const i=keep[k], t=tris[i], sh=shade[k], sv=sval[k];
     let r,g,b;
-    if(f.s>=0){const c=stressColor(f.s);
+    if(sv>=0){const c=stressColor(sv);
       // Keep the hue, let the lighting move the value only: a red facet turned
       // away from the light must still read red, or the shading invents cool
       // spots the solver never found.
       const lit=0.45+0.55*sh; r=c[0]*lit|0; g=c[1]*lit|0; b=c[2]*lit|0;}
     else {r=150*sh+30|0; g=157*sh+30|0; b=174*sh+30|0;}
-    const s0=f.p[0],s1=f.p[1],s2=f.p[2];ctx.beginPath();
-    ctx.moveTo(s0[0]*sc+ox,-s0[1]*sc+oy);ctx.lineTo(s1[0]*sc+ox,-s1[1]*sc+oy);ctx.lineTo(s2[0]*sc+ox,-s2[1]*sc+oy);
+    // Reuse the colour string. Tens of thousands of 'rgb(r,g,b)' literals per
+    // frame is tens of thousands of allocations and as many colour parses, for
+    // a few hundred distinct values; quantising to 4 levels per channel is
+    // invisible on a shaded facet and makes the cache hit almost always.
+    let x0,y0,x1,y1,x2,y2;
+    if(verts){
+      const i0=t[0],i1=t[1],i2=t[2];
+      x0=RX[i0]*sc+ox; y0=-RY[i0]*sc+oy; x1=RX[i1]*sc+ox; y1=-RY[i1]*sc+oy;
+      x2=RX[i2]*sc+ox; y2=-RY[i2]*sc+oy;
+    }else{
+      const p0=rot(t[0]),p1=rot(t[1]),p2=rot(t[2]);
+      x0=p0[0]*sc+ox; y0=-p0[1]*sc+oy; x1=p1[0]*sc+ox; y1=-p1[1]*sc+oy;
+      x2=p2[0]*sc+ox; y2=-p2[1]*sc+oy;
+    }
+    ctx.beginPath();
+    ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.lineTo(x2,y2);
     ctx.closePath();
-    const col='rgb('+r+','+g+','+b+')';
+    const ck=((r>>2)<<12)|((g>>2)<<6)|(b>>2);
+    let col=_colCache.get(ck);
+    if(col===undefined){col='rgb('+(r&~3)+','+(g&~3)+','+(b&~3)+')';_colCache.set(ck,col)}
     ctx.fillStyle=col;ctx.fill();
     // Stroke each facet in its own fill colour. Canvas antialiases the edge of
     // a filled path, so two triangles sharing an edge each cover about half of
@@ -1101,7 +1281,7 @@ function render3d(){
     // that is invisible, at 60,000 it reads as a wireframe drawn over the part.
     // Skipped while dragging, where the seams are moving too fast to see and
     // the second path per facet is the difference between smooth and not.
-    if(!v3.drag){ctx.strokeStyle=col;ctx.lineWidth=0.6;ctx.stroke();}}
+    if(stroke){ctx.strokeStyle=col;ctx.lineWidth=0.6;ctx.stroke();}}
 
   // Placed supports and loads, through the same projection as the facets so
   // they stay on the surface as it turns.
@@ -1194,7 +1374,32 @@ function stressColor(v){const s=[[0,[0,200,70]],[.25,[120,210,0]],[.5,[234,179,8
   for(let i=1;i<s.length;i++)if(v<=s[i][0]){const[a,ca]=s[i-1],[b,cb]=s[i],t=(v-a)/(b-a||1);return ca.map((c,j)=>Math.round(c+(cb[j]-c)*t))}return[255,0,0]}
 
 /* ---- solid (3D) stress map — the path taken when "2D plate" is off ---- */
+/* A support and a load are now the whole instruction.
+
+   With the load case gone there is no fallback: a part with nothing placed
+   has nothing holding it and nothing pushing it, and the honest response is
+   to say so rather than to invent an end-band clamp the reader never asked
+   for and cannot see. Checked here, before the upload, so the answer is
+   instant instead of arriving after a minute of meshing. */
+function picksReady(list, where){
+  const held = list.filter(p => p.role === 'fixed').length;
+  const loaded = list.filter(p => p.role === 'load').length;
+  if(held && loaded) return true;
+  const missing = !held && !loaded
+    ? 'a support and a load'
+    : (!held ? 'a support' : 'a load');
+  showError('Nothing to solve yet — this part needs ' + missing + '.\n\n'
+    + 'Under "Click the part to place", choose Supported or Bears load, pick '
+    + 'Point or Face, then click the part ' + where + '. '
+    + 'Placed markers are what the solve uses.');
+  // After showError, which writes its own status line.
+  $('status').textContent = 'Waiting for ' + missing;
+  $('run').disabled = false;
+  return false;
+}
+
 async function analyze3d(){
+  if(!picksReady(PICKS3D, 'in the 3D Solid tab')) return;
   $('run').disabled=true;
   // Clear it up front. A stale banner from the previous part sitting over a
   // fresh solve is worse than no banner at all.
@@ -1247,6 +1452,7 @@ async function analyze(){
   // Unchecked "Pocketing (2D plates)" means the part is not a plate, so it gets
   // a real volume solve rather than a plane-stress one painted onto a 3D shape.
   if(!$('pocket').checked){ return analyze3d(); }
+  if(!picksReady(PICKS, 'on the stress map')) return;
   solid3d=null;
   $('run').disabled=true; updateSfWarn(null); updateMeshWarn(null); clearError(); $('status').textContent='Meshing + solving…';
   const fd=new FormData();
@@ -1957,7 +2163,149 @@ function setPickShape(s){
   pickShape = s;
   for(const b of document.querySelectorAll('.pkShape'))
     b.classList.toggle('on', b.dataset.s === s);
+  if(s !== 'region') cancelRegion();
+  if(s === 'region') setStatusHint('Click round the area you want on one face. '
+    + 'Enter or a click back on the first point closes it; Esc cancels.');
   renderPickList();
+  if(view === '3d') render3d();
+}
+
+/* ---- drawing a boundary on a face -------------------------------------
+
+   A whole face is often more than is meant: a bearing presses on an arc of a
+   bore, a bolt head bears on a washer-sized patch of a flat one. Region mode
+   takes the face under the first click, keeps its plane, and collects the
+   clicks after it as an outline ON that plane -- so the points stay on the
+   surface even where the cursor drifts off it, and the polygon can never be
+   skew.
+
+   3D only. On the flat views an outline round part of an edge is what Face
+   already gives you: a span between two points. */
+let SKETCH = null;
+
+function planeBasis3(n){
+  // Must match _plane_basis in app/fem3d.py, or the outline the user drew and
+  // the outline the solver tests against are two different drawings.
+  const l = Math.hypot(n[0], n[1], n[2]) || 1;
+  const u0 = [n[0]/l, n[1]/l, n[2]/l];
+  const ref = Math.abs(u0[0]) < 0.9 ? [1,0,0] : [0,1,0];
+  let u = [u0[1]*ref[2]-u0[2]*ref[1], u0[2]*ref[0]-u0[0]*ref[2],
+           u0[0]*ref[1]-u0[1]*ref[0]];
+  const lu = Math.hypot(u[0],u[1],u[2]) || 1;
+  u = [u[0]/lu, u[1]/lu, u[2]/lu];
+  const v = [u0[1]*u[2]-u0[2]*u[1], u0[2]*u[0]-u0[0]*u[2],
+             u0[0]*u[1]-u0[1]*u[0]];
+  return {n: u0, u: u, v: v};
+}
+
+function projTo2(b, c, p){
+  const d = [p[0]-c[0], p[1]-c[1], p[2]-c[2]];
+  return [d[0]*b.u[0]+d[1]*b.u[1]+d[2]*b.u[2],
+          d[0]*b.v[0]+d[1]*b.v[1]+d[2]*b.v[2]];
+}
+
+function onPlane(b, c, p){
+  // Drop the out-of-plane part, so every vertex sits exactly on the face.
+  const d = [p[0]-c[0], p[1]-c[1], p[2]-c[2]];
+  const k = d[0]*b.n[0]+d[1]*b.n[1]+d[2]*b.n[2];
+  return [p[0]-k*b.n[0], p[1]-k*b.n[1], p[2]-k*b.n[2]];
+}
+
+function inPoly2(x, y, poly){
+  let inside = false;
+  for(let i = 0, j = poly.length - 1; i < poly.length; j = i++){
+    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi)
+      inside = !inside;
+  }
+  return inside;
+}
+
+function cancelRegion(){
+  if(SKETCH){ SKETCH = null; if(view === '3d') render3d() }
+}
+
+/* Close the outline and turn it into a pick. */
+function finishRegion(){
+  if(!SKETCH || SKETCH.pts.length < 3){
+    setStatusHint('A region needs at least three points.');
+    return false;
+  }
+  const f = SKETCH.face, b = SKETCH.basis, c = [f.x, f.y, f.z];
+  const poly2 = SKETCH.pts.map(p => projTo2(b, c, p));
+  // Keep the face's triangles that fall inside, so the shading shows the
+  // region rather than the whole face. The solver re-does this on its own
+  // mesh; this is only what gets drawn.
+  const src = solid3d || mesh3d;
+  const inside = [];
+  for(const ti of (f.tri || [])){
+    const g = tri3dGeom(src, ti);
+    const q = projTo2(b, c, g.c);
+    if(inPoly2(q[0], q[1], poly2)) inside.push({ti: ti, g: g});
+  }
+  const tri = inside.map(o => o.ti);
+  // Arrow positions come from the region's OWN triangles, not from the
+  // face's sample list filtered down. The face carries at most 240 samples
+  // spread over all of it, so a small region would inherit one or two of
+  // them and draw one or two arrows — which reads as a point, not a region.
+  const MAXR = 60;
+  const stepR = Math.max(1, Math.ceil(inside.length / MAXR));
+  const pts = [];
+  for(let i = 0; i < inside.length; i += stepR){
+    const g = inside[i].g;
+    pts.push([g.c[0], g.c[1], g.c[2], g.n[0], g.n[1], g.n[2]]);
+  }
+  let cx = 0, cy = 0, cz = 0;
+  for(const p of SKETCH.pts){ cx += p[0]; cy += p[1]; cz += p[2] }
+  const k = SKETCH.pts.length;
+  const q = Object.assign({role: SKETCH.role, shape: 'region',
+      x: cx/k, y: cy/k, z: cz/k, nx: f.nx, ny: f.ny, nz: f.nz,
+      poly: SKETCH.pts.map(p => p.map(v => +v.toFixed(4))),
+      pts: pts, tri: tri, r: f.r,
+      tol: Math.min(Math.max(src.span * 0.002, 0.15), 0.8),
+      label: 'region on a face (' + k + ' points)'},
+    SKETCH.role === 'load' ? loadSpec() : {});
+  if(q.role === 'load' && !q.pressure && !q.torque){
+    q.fx = 0; q.fy = 0; q.fz = 0; q.dir3 = 'face';
+  }
+  PICKS3D.push(q);
+  SEL = {list: '3d', i: PICKS3D.length - 1};
+  SKETCH = null;
+  setStatusHint('Region placed — ' + pts.length + ' sample points inside it.');
+  afterPickChange();
+  return true;
+}
+
+/* A click while Region is selected. Returns true when it was handled. */
+function regionClick(e){
+  const src = solid3d || mesh3d; if(!src) return false;
+  const hit = pick3dAt(e);
+  if(!hit){ setStatusHint('Click on the solid itself.'); return true }
+  if(!SKETCH){
+    const f = faceAt3d(src, hit.ti);
+    if(!f || !(f.nx || f.ny || f.nz)){
+      setStatusHint('Start a region on a flat face — a curved one has no '
+        + 'single plane to draw on.');
+      return true;
+    }
+    SKETCH = {role: pickMode, face: f, basis: planeBasis3([f.nx, f.ny, f.nz]),
+              pts: []};
+  }
+  const b = SKETCH.basis, c = [SKETCH.face.x, SKETCH.face.y, SKETCH.face.z];
+  const p = onPlane(b, c, hit.p);
+  // A click back on the first point closes the loop, the way a sketch tool
+  // does. Measured against the part, not the screen, so it behaves the same
+  // at any zoom.
+  if(SKETCH.pts.length >= 3){
+    const a = SKETCH.pts[0];
+    if(Math.hypot(p[0]-a[0], p[1]-a[1], p[2]-a[2]) < src.span * 0.03)
+      return finishRegion() || true;
+  }
+  SKETCH.pts.push(p);
+  setStatusHint(SKETCH.pts.length + ' point' + (SKETCH.pts.length > 1 ? 's' : '')
+    + ' — Enter to close, Esc to cancel.');
+  render3d();
+  return true;
 }
 
 function syncDirUI(){
@@ -2548,6 +2896,7 @@ function pick3dHitTest(e){
 function solidClick(e){
   if(_suppressClick){_suppressClick = false; return}
   if(pickMode === 'off' || v3.dragged) return;
+  if(pickShape === 'region' && regionClick(e)) return;
   const src = solid3d || mesh3d; if(!src) return;
   const hit = pick3dHitTest(e);
   if(hit >= 0){
@@ -2596,6 +2945,10 @@ function solidClick(e){
    before it decides the gesture is a rotation. */
 function solidMove(e){
   if(!PDRAG || PDRAG.list !== '3d') return;
+  // A region is its outline. Sliding it would leave the polygon behind on the
+  // old part of the face, so it is deleted and redrawn instead of moved.
+  const pr = PICKS3D[PDRAG.i];
+  if(pr && pr.shape === 'region'){ PDRAG = null; return }
   if(Math.abs(e.clientX - PDRAG.x0) > 3 || Math.abs(e.clientY - PDRAG.y0) > 3)
     PDRAG.moved = true;
   if(!PDRAG.moved) return;
@@ -2623,6 +2976,14 @@ function solidUp(){
    unusable. Delete does the same thing, because half of everyone reaches for
    that one. */
 function pickKey(e){
+  const tg = e.target, tn = tg && tg.tagName;
+  const typing = tn === 'INPUT' || tn === 'TEXTAREA' || tn === 'SELECT'
+                 || (tg && tg.isContentEditable);
+  if(SKETCH && !typing){
+    if(e.key === 'Enter'){ e.preventDefault(); finishRegion(); return }
+    if(e.key === 'Escape'){ e.preventDefault(); cancelRegion();
+      setStatusHint('Region cancelled.'); return }
+  }
   if(e.key !== 'Backspace' && e.key !== 'Delete') return;
   const t = e.target, tag = t && t.tagName;
   if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
@@ -2657,8 +3018,8 @@ function afterPickChange(){
 function renderPickList(){
   const hint = $('pickHint');
   if(hint) hint.textContent = (pickMode === 'off')
-    ? 'Works on the stress map, the pocketing view and the 3D solid. Anything '
-      + 'placed here is used instead of the load case above.'
+    ? 'Say where the part is held and where the load goes — at least one of '
+      + 'each. Works on the stress map, the pocketing view and the 3D solid.'
     : 'Click to place. Click a marker to select it, drag it to move it, '
       + 'Backspace to delete it.';
   const el = $('pickList'); if(!el) return;
@@ -2666,7 +3027,7 @@ function renderPickList(){
   $('pickClear').style.display = n ? '' : 'none';
   if(!n){
     el.innerHTML = '<span style="font-size:.62rem;color:#737373">'
-      + 'Nothing placed — the load case above is being used.</span>';
+      + 'Nothing placed yet — mark a support and a load before running.</span>';
     return;
   }
   const all = PICKS.concat(PICKS3D);
@@ -2707,8 +3068,8 @@ function renderPickList(){
   el.innerHTML = '<div style="font-size:.64rem;color:#a3a3a3;line-height:1.6">'
     + esc(bits.join(' · ')) + '</div>'
     + (loaded && !held ? '<div style="font-size:.6rem;color:#e5a0a0;'
-        + 'margin-top:4px">Nothing is holding the part — add a support, or '
-        + 'the load case\'s own support is used.</div>' : '');
+        + 'margin-top:4px">Nothing is holding the part — add a support '
+        + 'before running.</div>' : '');
 }
 
 /* Markers, in the two colours the solver's own supports and arrows already
@@ -2964,6 +3325,44 @@ function drawPicks3d(ctx, rot, S){
     }
     ctx.stroke();
     ctx.restore();
+
+    // A region shows the outline it was drawn with, closed. The shading and
+    // the arrows above already came from the triangles and samples inside
+    // it; this is the edge that says where the user actually stopped.
+    if(p.shape === 'region' && p.poly && p.poly.length >= 3){
+      ctx.save();
+      ctx.strokeStyle = col; ctx.lineWidth = on ? 2.4 : 1.8;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      p.poly.forEach((w, k) => {
+        const z = S(rot(w));
+        if(k) ctx.lineTo(z[0], z[1]); else ctx.moveTo(z[0], z[1]);
+      });
+      ctx.closePath(); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // The outline being drawn right now: the points so far, the segments
+  // between them, and a ring on the first point to show what closes the
+  // loop.
+  if(SKETCH && SKETCH.pts.length){
+    const col = SKETCH.role === 'fixed' ? '#7dd3fc' : '#ffd166';
+    ctx.save();
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 2;
+    ctx.beginPath();
+    SKETCH.pts.forEach((w, k) => {
+      const z = S(rot(w));
+      if(k) ctx.lineTo(z[0], z[1]); else ctx.moveTo(z[0], z[1]);
+    });
+    if(SKETCH.pts.length >= 3){ ctx.globalAlpha = .55; ctx.closePath() }
+    ctx.stroke(); ctx.globalAlpha = 1;
+    SKETCH.pts.forEach((w, k) => {
+      const z = S(rot(w));
+      ctx.beginPath(); ctx.arc(z[0], z[1], k ? 3.2 : 5, 0, 6.2832);
+      if(k) ctx.fill(); else { ctx.lineWidth = 2; ctx.stroke() }
+    });
+    ctx.restore();
   }
 }
 
@@ -2989,6 +3388,12 @@ function picks3dForPost(){
     if(p.shape === 'plane')
       Object.assign(q, {shape: 'plane', nx: p.nx, ny: p.ny, nz: p.nz,
                         tol: p.tol || 0.6});
+    else if(p.shape === 'region' && p.poly && p.poly.length >= 3)
+      // The outline goes, not the samples: the solver re-tests its own mesh
+      // against the polygon rather than trusting a point cloud measured off
+      // the viewer's tessellation.
+      Object.assign(q, {shape: 'region', nx: p.nx, ny: p.ny, nz: p.nz,
+                        poly: p.poly, tol: p.tol || 0.6});
     else if(p.shape === 'patch' && p.pts && p.pts.length)
       // Rounded on the way out. Full double precision on several hundred
       // samples is a few hundred kilobytes of request body saying nothing: a

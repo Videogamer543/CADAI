@@ -66,6 +66,61 @@ MAX_P2_DOFS = int(os.environ.get("CADAI_3D_MAX_DOFS", "52000"))
 P2_DOFS_PER_NODE = 20.0
 
 
+MESH_CACHE = os.path.join(tempfile.gettempdir(), "cadai_meshcache")
+MESH_CACHE_KEEP = 16
+# How long the whole mesh ladder may spend before it stops trying to be
+# clever. Not a guarantee of a fast answer -- gmsh does not take instructions
+# -- but a promise that the app stops ADDING to the wait once this is gone.
+MESH_DEADLINE_S = float(os.environ.get("CADAI_MESH_DEADLINE", "8"))
+
+
+def _cache_key(data: bytes, target_tets: int):
+    import hashlib
+    h = hashlib.sha256()
+    h.update(data)
+    h.update(b"|%d" % int(target_tets))
+    return h.hexdigest()[:32]
+
+
+def _cache_get(key):
+    p = os.path.join(MESH_CACHE, key + ".npz")
+    if not os.path.exists(p):
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as d:
+            nodes = np.array(d["nodes"], dtype=np.float64)
+            tets = np.array(d["tets"]).astype(np.int64)
+            note = str(d["note"]) if "note" in d.files else ""
+        os.utime(p, None)              # most-recently-used, for the trim below
+        return nodes, tets, note
+    except Exception:
+        try:
+            os.unlink(p)
+        except Exception:
+            pass
+        return None
+
+
+def _cache_put(key, nodes, tets, note):
+    try:
+        os.makedirs(MESH_CACHE, exist_ok=True)
+        tmp = os.path.join(MESH_CACHE, key + ".tmp%d.npz" % os.getpid())
+        np.savez_compressed(tmp, nodes=nodes, tets=tets, note=note or "")
+        os.replace(tmp, os.path.join(MESH_CACHE, key + ".npz"))
+        # Keep the newest few. Cloud Run's /tmp is RAM, so an unbounded cache
+        # would be spent out of the same budget the solve needs.
+        files = sorted((os.path.getmtime(os.path.join(MESH_CACHE, f)),
+                        os.path.join(MESH_CACHE, f))
+                       for f in os.listdir(MESH_CACHE) if f.endswith(".npz"))
+        for _t, f in files[:-MESH_CACHE_KEEP]:
+            try:
+                os.unlink(f)
+            except Exception:
+                pass
+    except Exception:
+        pass                            # a cache that fails must not fail a solve
+
+
 def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
     """STEP bytes → (nodes_mm, tets). Runs gmsh out of process.
 
@@ -94,6 +149,16 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
     kilobytes of Temp later, instead of the whole analysis dying at the finish
     line with the answer already computed.
     """
+    # Cached on the hash of the file and the element budget. The expensive
+    # part of a 3D analysis on an awkward solid is gmsh, not the solve, and
+    # the way anyone uses this tool is to analyse one part several times while
+    # moving the supports and loads around. Only the first of those runs has
+    # any meshing to do.
+    key = _cache_key(data, target_tets)
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+
     td = tempfile.mkdtemp(prefix="stressviz_vol_")
     try:
         sp = os.path.join(td, "part.step")
@@ -116,14 +181,41 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
         skip = set()
         spent = []
         t_ladder = time.time()
-        for i in range(len(STRATEGIES)):
+        capped = False
+        # An explicit queue rather than `for i in range(...)`: when the
+        # deadline bites, the ladder jumps to the coarse rung and must then
+        # STOP. Reassigning a Python loop variable does not do that -- the
+        # next iteration overwrites it and the walk carries on from where it
+        # was, re-running rungs that had already been passed.
+        queue = list(range(len(STRATEGIES)))
+        while queue:
+            i = queue.pop(0)
             if i in skip:
                 continue
+            # Stop ADDING to the wait once the budget is gone.
+            #
+            # Each rung is a fresh interpreter that loads gmsh and tries the
+            # whole solid again, and on a part with a few hundred surfaces a
+            # failed rung costs the best part of a minute. Walking all seven
+            # is how a single analysis reached five minutes. Past the
+            # deadline the ladder makes ONE more attempt, at the coarsest
+            # setting with a reduced element budget, and reports that it did
+            # -- a coarse answer that arrives is worth more than an exact one
+            # that is still meshing, as long as nobody is told it was exact.
+            left = MESH_DEADLINE_S - (time.time() - t_ladder)
+            if left <= 0 and not capped and i < len(STRATEGIES) - 2:
+                capped = True
+                i = len(STRATEGIES) - 2        # "curvature off, coarse"
+                queue = []                     # this attempt is the last one
+                if i in skip:
+                    break
+            budget = int(max(8, min(300, left if left > 0 else 25)))
+            tgt = int(target_tets * (0.45 if capped else 1.0))
             t0 = time.time()
             r = subprocess.run(
                 [sys.executable, "-m", "app.vol_worker", sp, out,
-                 str(int(target_tets)), str(i)],
-                cwd=root, env=env, capture_output=True, timeout=300)
+                 str(tgt), str(i)],
+                cwd=root, env=env, capture_output=True, timeout=budget + 20)
             spent.append((STRATEGIES[i][0], time.time() - t0))
             if r.returncode == 0 and os.path.exists(out):
                 with np.load(out) as d:
@@ -138,7 +230,11 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                     # attempts and their seconds turns an opaque wait into
                     # something the reader can act on.
                     tried = ", ".join("%s %.0f s" % (n, t) for n, t in spent)
-                    note = ("meshed with the '%s' fallback: the standard "
+                    cap = ("  The element budget was cut and the finest "
+                           "settings skipped because meshing passed its "
+                           "%.0f s limit -- treat small features as "
+                           "approximate." % MESH_DEADLINE_S) if capped else ""
+                    note = (cap + "meshed with the '%s' fallback: the standard "
                             "settings could not mesh this solid (%s). "
                             "%d settings were tried, %.0f s in all (%s) -- "
                             "that is where the wait went. The stress field is "
@@ -146,6 +242,11 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                             "a little caution."
                             % (label or STRATEGIES[i][0], errs[0],
                                len(spent), time.time() - t_ladder, tried))
+                elif capped:
+                    note = ("The standard settings worked but meshing passed "
+                            "its %.0f s limit, so the element budget was cut "
+                            "-- treat small features as approximate."
+                            % MESH_DEADLINE_S)
                 break
             err = (r.stderr or b"").decode("utf8", "replace").strip()
             last = err.splitlines()[-1] if err else "no message"
@@ -188,6 +289,7 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
             raise RuntimeError(
                 "volume meshing failed at every setting. Attempts -- "
                 + " | ".join(errs))
+        _cache_put(key, nodes, tets, note)
         return nodes, tets, note
     finally:
         shutil.rmtree(td, ignore_errors=True)

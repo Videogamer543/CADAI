@@ -167,8 +167,16 @@ def _parse_picks(raw, dims=2):
                 return default
             return v if math.isfinite(v) else default
 
+        shape = str(it.get("shape") or "").lower()
         r = num("r")
-        if r <= 0:
+        # A radius is how a POINT says how much of the boundary it means, so a
+        # point without one is meaningless and is dropped. A shape that
+        # carries its own extent -- a drawn outline, a cloud of samples -- does
+        # not need one, and refusing it for a missing radius throws away a
+        # perfectly well specified selection. That is not hypothetical: it is
+        # what made the first end-to-end region solve come back at 0.00 MPa,
+        # with the pick silently gone and the load case quietly used instead.
+        if r <= 0 and shape not in ("region", "patch"):
             continue
         rec = {"role": ("fixed" if role in ("fixed", "support") else role),
                "x": num("x"), "y": num("y"), "r": r}
@@ -177,7 +185,6 @@ def _parse_picks(raw, dims=2):
         # that goes with it is actually present, so a pick claiming to be a
         # span but carrying no endpoints degrades to the point it already is
         # rather than reaching the solver half-formed.
-        shape = str(it.get("shape") or "").lower()
         if shape == "span" and dims == 2:
             x0, y0 = num("x0", rec["x"]), num("y0", rec["y"])
             x1, y1 = num("x1", rec["x"]), num("y1", rec["y"])
@@ -187,6 +194,26 @@ def _parse_picks(raw, dims=2):
             nx, ny, nz = num("nx"), num("ny"), num("nz")
             if math.sqrt(nx * nx + ny * ny + nz * nz) > 0.0:
                 rec.update(shape="plane", nx=nx, ny=ny, nz=nz,
+                           tol=max(num("tol", 0.5), 0.05))
+        elif shape == "region" and dims == 3:
+            # A boundary drawn on a face: the face's plane, plus the outline.
+            # Three points is the fewest that enclose anything; anything less
+            # is a stray click and is dropped rather than guessed at.
+            nx, ny, nz = num("nx"), num("ny"), num("nz")
+            raw_poly = it.get("poly")
+            poly = []
+            if isinstance(raw_poly, list):
+                for q in raw_poly[:MAX_PATCH_PTS]:
+                    if not isinstance(q, (list, tuple)) or len(q) < 3:
+                        continue
+                    try:
+                        w = [float(a) for a in q[:3]]
+                    except (TypeError, ValueError):
+                        continue
+                    if all(math.isfinite(a) for a in w):
+                        poly.append(w)
+            if len(poly) >= 3 and math.sqrt(nx * nx + ny * ny + nz * nz) > 0.0:
+                rec.update(shape="region", nx=nx, ny=ny, nz=nz, poly=poly,
                            tol=max(num("tol", 0.5), 0.05))
         elif shape == "patch" and dims == 3:
             # A curved face: points with normals, spread over the surface.

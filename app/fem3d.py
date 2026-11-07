@@ -256,6 +256,103 @@ def _outward_facet_normals(m, boundary, pts, mids):
         return fn, False
 
 
+def _plane_basis(n):
+    """Two orthonormal in-plane axes from a normal, chosen deterministically.
+
+    Both the polygon and the facets have to land in the SAME 2D frame or the
+    point-in-polygon test is comparing two different drawings. Deriving the
+    frame here, from the normal alone, means the browser never has to send it
+    and the two can never disagree.
+    """
+    n = np.asarray(n, float)
+    n = n / (np.linalg.norm(n) or 1.0)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 \
+        else np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, ref)
+    u = u / (np.linalg.norm(u) or 1.0)
+    v = np.cross(n, u)
+    return u, v
+
+
+def _inside_polygon(px, py, poly):
+    """Ray casting, vectorised over all the facets at once.
+
+    poly is (k, 2). Returns a boolean array over the points. The usual
+    crossing-number rule: count the edges a ray to +x passes through.
+    """
+    inside = np.zeros(px.shape, bool)
+    k = poly.shape[0]
+    for i in range(k):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % k]
+        if y1 == y2:
+            continue
+        straddles = (y1 > py) != (y2 > py)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xx = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+        inside ^= straddles & (px < xx)
+    return inside
+
+
+def _region_facets(m, boundary, pts, mids, pick):
+    """Part of a face: the facets inside a boundary drawn on it.
+
+    A whole face is often more than is wanted -- a bearing presses on an arc
+    of a bore, a bolt head bears on a washer-sized patch of a flat one. This
+    is the same plane test a face selection does, with one more condition:
+    projected into the plane, the facet's midpoint has to fall inside the
+    polygon the user drew.
+
+    The polygon arrives as points in space, on the face. Projecting it here
+    with the same basis as the facets keeps the two in one frame.
+    """
+    raw = pick.get("poly") or []
+    if len(raw) < 3:
+        return None
+    n = np.array([float(pick.get("nx", 0.0)), float(pick.get("ny", 0.0)),
+                  float(pick.get("nz", 0.0))])
+    if float(np.linalg.norm(n)) <= 0.0:
+        return None
+    u, v = _plane_basis(n)
+    n = n / float(np.linalg.norm(n))
+    c = np.array([float(pick.get("x", 0.0)), float(pick.get("y", 0.0)),
+                  float(pick.get("z", 0.0))]) * 1e-3
+    P = np.asarray(raw, float) * 1e-3                      # (k, 3) in metres
+    rel = P - c
+    poly = np.stack([rel @ u, rel @ v], axis=1)
+
+    fn, signed = _outward_facet_normals(m, boundary, pts, mids)
+    rel_f = mids - c[:, None]
+    fx = (rel_f * u[:, None]).sum(axis=0)
+    fy = (rel_f * v[:, None]).sum(axis=0)
+    flat = np.abs((rel_f * n[:, None]).sum(axis=0))
+    tol = max(float(pick.get("tol", 0.0)), 0.05) * 1e-3
+
+    align = (fn * n[:, None]).sum(axis=0)
+    if signed:
+        # Same one-off sign decision as a face pick: the tessellation's winding
+        # is arbitrary, so only the relative direction is trusted, and it is
+        # settled on the facet nearest the middle of the drawn region.
+        near = int(np.argmin(flat + np.hypot(fx, fy)))
+        if float(align[near]) < 0.0:
+            align = -align
+    else:
+        align = np.abs(align)
+
+    keep = (flat <= tol) & (align >= 0.86) & _inside_polygon(fx, fy, poly)
+    if keep.any():
+        return boundary[keep]
+    # Nothing inside the outline. Returning an empty set would drop the
+    # condition silently, so fall back to the single facet closest to the
+    # middle of what was drawn -- wrong in extent, right in kind, and visible
+    # as a point rather than a region.
+    inring = np.where(flat <= 3.0 * tol)[0]
+    if inring.size:
+        j = inring[int(np.argmin(np.hypot(fx[inring], fy[inring])))]
+        return boundary[[int(j)]]
+    return boundary[[int(np.argmin(flat))]]
+
+
 def _patch_facets(m, boundary, pts, mids, d, pick):
     """A selected face of ANY shape, carried as sampled points with normals.
 
@@ -369,6 +466,10 @@ def _pick_facets3d(m, pick, boundary=None):
     r = max(float(pick.get("r", 0.0)), 1e-6) * 1e-3
     d = np.sqrt(((mids - c[:, None]) ** 2).sum(axis=0))
     shape = str(pick.get("shape") or "")
+    if shape == "region":
+        got = _region_facets(m, boundary, pts, mids, pick)
+        if got is not None:
+            return got
     if shape == "patch":
         return _patch_facets(m, boundary, pts, mids, d, pick)
     if shape != "plane":
