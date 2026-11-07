@@ -39,7 +39,8 @@ OCC healing (OCCFixSmallEdges / OCCFixSmallFaces / OCCSewFaces) is deliberately
 NOT in the ladder. Measured on a 40-tooth pulley it took 104 seconds and
 produced zero tetrahedra -- it removes the small faces the part is made of.
 
-Usage:  python -m app.vol_worker <step_path> <out_npz> <target_tets>
+Usage:  python -m app.vol_worker <step_path> <out_npz> [target_tets]
+                                [strategy] [max_accept_tets]
 """
 import sys
 import numpy as np
@@ -67,14 +68,19 @@ STRATEGIES = (
 
 
 class BudgetExceeded(RuntimeError):
-    """Too many elements at these settings -- NOT a meshing failure.
+    """The coarsest mesh this solid accepts is more than the solver can carry.
 
-    Kept distinct because the two escalate for different reasons and deserve
-    different words. A part with forty gear teeth legitimately overshoots the
-    element budget at full curvature and is meshed coarser; that is routine
-    and telling the user their mesh is "degraded" for it is crying wolf. An
-    overlapping-facet error is a real failure of this solid at these settings
-    and does deserve to be said out loud.
+    NOT "the mesh overshot the target". It used to mean that, and that was the
+    bug: the target is what we would LIKE, and a part made of several hundred
+    small faces has a minimum element count fixed by its own edges -- 149 gear
+    teeth floor at about 13,000 tetrahedra however coarsely you ask. Raising
+    this on a 13,651-element mesh because 5,600 were wanted threw away a
+    perfectly solvable mesh, and did it on every rung, so the user was told
+    "volume meshing failed at every setting" about a part that meshes fine.
+
+    Now an overshoot travels upward in the rung's label and the orchestrator
+    decides; this is raised only when the floor is above what the server can
+    actually factorise, which is a true refusal and deserves its own words.
     """
 
 
@@ -86,12 +92,42 @@ def _count_tets(gmsh):
     return 0
 
 
-def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False):
+def _harvest(gmsh):
+    """Pull (coords, tets, surf) out of gmsh's CURRENT mesh.
+
+    Lifted out of _attempt so the size loop can take a copy of a mesh the
+    moment it sees one, instead of relying on gmsh's state still holding the
+    one it wants. It does not: every `generate(3)` overwrites it, and the loop
+    used to pick its best count and then return whatever the LAST attempt had
+    left behind -- see the `best` snapshot in _attempt.
+    """
+    tags, coords, _ = gmsh.model.mesh.getNodes()
+    coords = np.asarray(coords, float).reshape(-1, 3)
+    idx = np.full(int(tags.max()) + 2, -1, np.int64)
+    idx[np.asarray(tags, np.int64)] = np.arange(len(tags))
+
+    def conn(dim, etype, k):
+        ets, _, ens = gmsh.model.mesh.getElements(dim)
+        for et, en in zip(ets, ens):
+            if et == etype:
+                return idx[np.asarray(en, np.int64).reshape(-1, k)]
+        return np.zeros((0, k), np.int64)
+
+    return coords, conn(3, 4, 4), conn(2, 2, 3)   # tets: 4-node, surf: 3-node
+
+
+def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False,
+             max_accept=0):
     """One rung. Opens the model fresh, meshes to budget, returns the arrays.
 
     Re-opening rather than re-meshing the loaded model is deliberate: a failed
     boundary recovery leaves gmsh's internal state partly built, and reusing it
     makes the next rung fail for reasons belonging to the previous one.
+
+    `max_accept` is the only number that can refuse a mesh outright: the most
+    elements the SOLVER can factorise, decided by the caller. `target_tets`
+    stays what it always was -- what we would like -- and overshooting it is
+    now reported, not fatal. See BudgetExceeded for why that changed.
     """
     if heal:
         gmsh.option.setNumber("Geometry.OCCFixDegenerated", 1)
@@ -121,7 +157,18 @@ def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False):
     # Never coarser than a third of the thin direction: a plate meshed with one
     # tet through its thickness cannot bend, and would report a part as several
     # times stiffer than it is.
-    h = min(h, max(spans[0] / 3.0, 1e-6))
+    #
+    # BUT only when the result is affordable. On a 149-tooth gear 4.762 mm
+    # thick this clamp pulled the starting size DOWN from 3.24 mm to 1.59 mm
+    # and the first mesh came back at 461,286 elements against a budget of
+    # 5,600 -- 17.9 seconds spent building a mesh that was certain to be
+    # discarded on the next line, on every plate-like part, every time. Three
+    # tets through the thickness is worth having; it is not worth an order of
+    # magnitude over budget before the loop has even started. So the clamp
+    # applies, and then backs off if what it asks for cannot be carried.
+    h_thin = max(spans[0] / 3.0, 1e-6)
+    if h_thin < h and 1.5 * vol / (h_thin ** 3) <= 3.0 * target:
+        h = h_thin
 
     gmsh.option.setNumber("Mesh.Algorithm", 6)
     gmsh.option.setNumber("Mesh.Algorithm3D", alg3d)
@@ -135,7 +182,11 @@ def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False):
     # process mid-factorisation, which surfaces as a 503 with an empty body and
     # no traceback anywhere. Nothing downstream can catch that.
     cap = int(max(target * 1.6, target + 2000))
-    best_n = None
+    # The most elements the caller says its solver can factorise. Zero means
+    # "no opinion", in which case nothing is refused on size -- the old
+    # behaviour of this module when called by hand.
+    ceiling = int(max(0, max_accept))
+    best_n, best = None, None
     for _ in range(4):
         gmsh.option.setNumber("Mesh.MeshSizeMin", h * minf)
         gmsh.option.setNumber("Mesh.MeshSizeMax", h * 1.6)
@@ -144,37 +195,50 @@ def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False):
         n_tets = _count_tets(gmsh)
         if not n_tets:
             raise RuntimeError("no tetrahedra produced")
+        prev_best = best_n
         if best_n is None or n_tets < best_n:
             best_n = n_tets
+            # Take the mesh NOW. gmsh keeps one mesh, and the next generate(3)
+            # replaces it, so a loop that records only the best COUNT and then
+            # reads gmsh at the end hands back the last mesh it happened to
+            # build -- which on an oscillating walk is the worse one.
+            best = _harvest(gmsh)
         if n_tets <= cap and n_tets >= 0.35 * target:
+            break
+        # Stop at the floor.
+        #
+        # Every CAD edge forces a node at each of its ends, so a part made of
+        # several hundred small faces has a minimum element count that belongs
+        # to the geometry and not to the size field. Measured on a 149-tooth
+        # gear: growing h from 1.59 mm to 16.9 mm took the count 461,286 ->
+        # 201,781 -> 151,884 -> 151,884. The last two are the same mesh, and
+        # the fourth generate cost 5.8 s to learn nothing. Once a coarser size
+        # buys less than 3% there is nothing left to buy.
+        if prev_best is not None and n_tets > 0.97 * prev_best:
             break
         h *= float(np.clip((n_tets / float(target)) ** (1.0 / 3.0), 0.45, 2.2))
 
-    n_tets = _count_tets(gmsh)
-    if n_tets > cap * 2:
-        raise BudgetExceeded(
-            "%d tetrahedra against a budget of %d" % (n_tets, cap))
-
-    tags, coords, _ = gmsh.model.mesh.getNodes()
-    coords = np.asarray(coords, float).reshape(-1, 3)
-    idx = np.full(int(tags.max()) + 2, -1, np.int64)
-    idx[np.asarray(tags, np.int64)] = np.arange(len(tags))
-
-    def conn(dim, etype, k):
-        ets, _, ens = gmsh.model.mesh.getElements(dim)
-        for et, en in zip(ets, ens):
-            if et == etype:
-                return idx[np.asarray(en, np.int64).reshape(-1, k)]
-        return np.zeros((0, k), np.int64)
-
-    tets = conn(3, 4, 4)          # 4-node tetrahedron
-    surf = conn(2, 2, 3)          # 3-node triangle
-    if tets.shape[0] == 0:
+    # Refuse only what cannot be SOLVED -- not what merely overshot the wish.
+    #
+    # This used to read `if n_tets > cap * 2: raise BudgetExceeded`, and that
+    # was wrong in a way that cost real users real analyses. A 149-tooth gear
+    # floors at about 13,000 elements; the budget on a machine without PARDISO
+    # is 3,500, so cap*2 is 11,200, so a perfectly solvable 13,651-element mesh
+    # was thrown away -- and then every other rung threw away its own, and the
+    # user was told "volume meshing failed at every setting" about a part that
+    # meshes fine. The overshoot is now reported upwards and the caller decides.
+    coords, tets, surf = best if best is not None else _harvest(gmsh)
+    n_tets = int(tets.shape[0])
+    if n_tets == 0:
         raise RuntimeError("gmsh produced no tetrahedra")
-    return coords, tets, surf
+    if ceiling and n_tets > ceiling:
+        raise BudgetExceeded(
+            "the coarsest mesh this solid accepts is %d tetrahedra; this "
+            "server can factorise %d" % (n_tets, ceiling))
+    return coords, tets, surf, n_tets, cap
 
 
-def build(path, target_tets=16000, strategy=0):
+def build(path, target_tets=16000, strategy=0, max_accept=0):
     """Run ONE strategy, in this process, and return its mesh.
 
     The ladder deliberately does NOT live in here any more. It used to: one
@@ -206,10 +270,18 @@ def build(path, target_tets=16000, strategy=0):
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
-        coords, tets, surf = _attempt(gmsh, path, target_tets,
-                                      curv, alg3d, minf, tol, heal)
+        coords, tets, surf, n_tets, cap = _attempt(
+            gmsh, path, target_tets, curv, alg3d, minf, tol, heal, max_accept)
     finally:
         gmsh.finalize()
+
+    # The rung's label now carries the overshoot when there is one, because the
+    # orchestrator turns this string into the sentence the user reads and it is
+    # the only place that knows the number. A mesh that came in under budget
+    # says nothing extra.
+    if n_tets > cap:
+        label = ("%s, %d elements (%d asked for)"
+                 % (label or "standard", n_tets, cap))
 
     # Drop vertices no tet references (gmsh emits nodes for 0D and 1D entities
     # too) and renumber, so the solver never sees a zero row in its matrix.
@@ -225,7 +297,10 @@ def main():
     path, out = sys.argv[1], sys.argv[2]
     target = int(sys.argv[3]) if len(sys.argv) > 3 else 16000
     strategy = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-    nodes, tets, surf, note = build(path, target, strategy)
+    # argv[5] -- the solver's ceiling. Optional, and absent means "refuse
+    # nothing on size", so running this module by hand still works.
+    max_accept = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+    nodes, tets, surf, note = build(path, target, strategy, max_accept)
     np.savez_compressed(out, nodes=nodes.astype(np.float64),
                         tets=tets.astype(np.int32),
                         surf=surf.astype(np.int32),

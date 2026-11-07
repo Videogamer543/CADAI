@@ -2302,8 +2302,7 @@ function regionClick(e){
       return finishRegion() || true;
   }
   SKETCH.pts.push(p);
-  setStatusHint(SKETCH.pts.length + ' point' + (SKETCH.pts.length > 1 ? 's' : '')
-    + ' — Enter to close, Esc to cancel.');
+  sketchHint();          // sticky: stays up until the sketch is closed
   render3d();
   return true;
 }
@@ -3002,11 +3001,39 @@ function pickKey(e){
 
 function clearPicks(){PICKS = []; PICKS3D = []; SEL = null; afterPickChange()}
 
-function setStatusHint(msg){
+/* A hint that goes away after 2.6 s, EXCEPT while a region sketch is open.
+
+   This is why a half-drawn region was a dead end: the prompt that says how to
+   finish it ("4 points -- Enter to close, Esc to cancel") was replaced by the
+   pick list two and a half seconds after the last click, so anyone who paused
+   to think was left with an outline on the part and nothing on screen telling
+   them Enter closes it. A countdown is right for "Deleted." and wrong for an
+   instruction the user is in the middle of following, so while SKETCH is live
+   the hint stays and is restored rather than cleared. */
+function setStatusHint(msg, sticky){
   const el = $('pickHint'); if(!el) return;
   el.textContent = msg;
   clearTimeout(setStatusHint._t);
-  setStatusHint._t = setTimeout(renderPickList, 2600);
+  if(sticky) return;
+  setStatusHint._t = setTimeout(() => {
+    if(SKETCH) sketchHint();          // back to the instruction, not the list
+    else renderPickList();
+  }, 2600);
+}
+
+/* The one sentence a half-drawn region needs, in one place so the click
+   handler, the Escape handler and the hint timer all say the same thing. */
+function sketchHint(){
+  if(!SKETCH) return;
+  const n = SKETCH.pts.length;
+  setStatusHint(n === 0
+    ? 'Click the first corner of the area you want on this face.'
+    : n < 3
+      ? n + ' point' + (n > 1 ? 's' : '') + ' — keep clicking round the area '
+        + '(each click draws a line from the last one). Esc to cancel.'
+      : n + ' points — press Enter to close the shape into a region, '
+        + 'or click the first point again. Esc to cancel.',
+    true);
 }
 
 function afterPickChange(){

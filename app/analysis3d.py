@@ -73,6 +73,28 @@ MESH_CACHE_KEEP = 16
 # -- but a promise that the app stops ADDING to the wait once this is gone.
 MESH_DEADLINE_S = float(os.environ.get("CADAI_MESH_DEADLINE", "8"))
 
+# The least wall time one rung is allowed, whatever the deadline says.
+#
+# The deadline's job is to stop the ladder STARTING new attempts, not to kill
+# an attempt that is working. The last version computed the subprocess timeout
+# from the time left -- `timeout=budget + 20`, so 28 s on an 8 s deadline --
+# and a 149-tooth gear needs about 40 s for its first rung. That rung was
+# killed at 28 s on every part of that weight, and because the timeout was
+# never caught (see the try/except in the ladder) the exception took the whole
+# request with it.
+MESH_RUNG_MIN_S = float(os.environ.get("CADAI_MESH_RUNG_MIN", "100"))
+
+# The most elements this server will attempt to solve AT ALL.
+#
+# Derived from the dof ceiling already measured for this solver rather than
+# invented: a linear tetrahedron mesh carries 3 unknowns per node and about
+# 3.5 tetrahedra per node, so MAX_P2_DOFS / 3 * 3.5 is the element count at
+# which even dropping to linear elements runs out of room. A mesh that is over
+# the wished-for budget but under this is solved, coarsely, and said so. A mesh
+# over this is refused with the reason -- a different thing from, and far more
+# useful than, "volume meshing failed at every setting".
+MAX_ACCEPT_TETS = int(MAX_P2_DOFS / 3.0 * 3.5)
+
 
 def _cache_key(data: bytes, target_tets: int):
     import hashlib
@@ -209,13 +231,40 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                 queue = []                     # this attempt is the last one
                 if i in skip:
                     break
-            budget = int(max(8, min(300, left if left > 0 else 25)))
-            tgt = int(target_tets * (0.45 if capped else 1.0))
+            # FIX 1 -- the timeout must not be able to kill a rung that is
+            # merely heavy. `budget + 20` off an 8 s deadline is 28 s, and the
+            # first rung of a 149-tooth gear needs about 40. Floor it.
+            budget = int(max(MESH_RUNG_MIN_S, min(300, left if left > 0 else 0)))
+            # FIX 2 -- do NOT cut the element budget on the capped attempt.
+            #
+            # This line used to read `tgt = int(target_tets * (0.45 if capped
+            # else 1.0))`, and the cut defeated itself: the worker's refusal
+            # threshold is derived from the target, so asking for fewer
+            # elements TIGHTENED the test the attempt had to pass. Measured on
+            # the part that reported this: the capped rung produced 9,192
+            # tetrahedra -- under the first rung's own threshold of 11,200 --
+            # and was rejected because it was being judged against 3,575. The
+            # deadline turned a slow success into a fast total failure. The
+            # coarse rung is coarse because of its SETTINGS; the budget it is
+            # measured against stays the same one.
+            tgt = int(target_tets)
             t0 = time.time()
-            r = subprocess.run(
-                [sys.executable, "-m", "app.vol_worker", sp, out,
-                 str(tgt), str(i)],
-                cwd=root, env=env, capture_output=True, timeout=budget + 20)
+            try:
+                # FIX 3 -- a timed-out rung is a failed rung, not a failed
+                # request. subprocess.run raises TimeoutExpired, nothing caught
+                # it, and with the old `timeout=300` it could never fire so the
+                # gap never showed. Shortening the timeout made it reachable,
+                # and the raw exception then escaped _mesh_step, run() and the
+                # endpoint -- no ladder, no fallback, no readable message.
+                r = subprocess.run(
+                    [sys.executable, "-m", "app.vol_worker", sp, out,
+                     str(tgt), str(i), str(MAX_ACCEPT_TETS)],
+                    cwd=root, env=env, capture_output=True, timeout=budget)
+            except subprocess.TimeoutExpired:
+                spent.append((STRATEGIES[i][0], time.time() - t0))
+                errs.append("%s: still meshing after %d s, abandoned"
+                            % (STRATEGIES[i][0], budget))
+                continue
             spent.append((STRATEGIES[i][0], time.time() - t0))
             if r.returncode == 0 and os.path.exists(out):
                 with np.load(out) as d:
@@ -230,10 +279,10 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                     # attempts and their seconds turns an opaque wait into
                     # something the reader can act on.
                     tried = ", ".join("%s %.0f s" % (n, t) for n, t in spent)
-                    cap = ("  The element budget was cut and the finest "
-                           "settings skipped because meshing passed its "
-                           "%.0f s limit -- treat small features as "
-                           "approximate." % MESH_DEADLINE_S) if capped else ""
+                    cap = ("  The finest settings were skipped because "
+                           "meshing passed its %.0f s limit -- treat small "
+                           "features as approximate. " % MESH_DEADLINE_S
+                           ) if capped else ""
                     note = (cap + "meshed with the '%s' fallback: the standard "
                             "settings could not mesh this solid (%s). "
                             "%d settings were tried, %.0f s in all (%s) -- "
@@ -243,10 +292,18 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                             % (label or STRATEGIES[i][0], errs[0],
                                len(spent), time.time() - t_ladder, tried))
                 elif capped:
-                    note = ("The standard settings worked but meshing passed "
-                            "its %.0f s limit, so the element budget was cut "
-                            "-- treat small features as approximate."
-                            % MESH_DEADLINE_S)
+                    note = ("Meshing passed its %.0f s limit, so the finer "
+                            "settings were not tried -- treat small features "
+                            "as approximate." % MESH_DEADLINE_S)
+                elif "elements (" in label:
+                    # The worker appends the overshoot to its own label when a
+                    # mesh came in over the wished-for budget. Say so plainly:
+                    # it is a real loss of resolution and the reason is the
+                    # part, not the settings.
+                    note = ("This solid would not mesh as finely as asked "
+                            "(%s) -- its small faces force a minimum element "
+                            "count. The stress field is real; treat the peak "
+                            "at small features as approximate." % label)
                 break
             err = (r.stderr or b"").decode("utf8", "replace").strip()
             last = err.splitlines()[-1] if err else "no message"
@@ -281,11 +338,45 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                         errs.append("%s: skipped, it changes only the 3D "
                                     "algorithm, which runs after the check "
                                     "that just failed" % STRATEGIES[j][0])
+
+            # Same economy for the element-count floor. When a rung meshes
+            # successfully but its coarsest mesh is still past what the solver
+            # can carry, the only thing that lowers that floor is less
+            # curvature refinement -- measured on a 149-tooth gear, 151,884
+            # elements at 12 curvature segments against 83,802 with curvature
+            # off. A rung carrying the SAME curvature setting will floor in the
+            # same place, so trying it is 30 s spent to be told the same thing.
+            if "coarsest mesh" in last:
+                for j in range(i + 1, len(STRATEGIES)):
+                    if j not in skip and STRATEGIES[j][1] >= STRATEGIES[i][1]:
+                        skip.add(j)
+                        errs.append("%s: skipped, it refines on curvature as "
+                                    "much as the setting that just hit the "
+                                    "element ceiling" % STRATEGIES[j][0])
             try:
                 os.unlink(out)
             except Exception:
                 pass
         if nodes is None:
+            # Name the real obstacle. A solid whose coarsest possible mesh is
+            # still too big for the solver has not "failed to mesh" -- it
+            # meshed, and the answer was too large to factorise. Telling the
+            # user their file failed, when what it needs is to be simplified
+            # or analysed as a plate, sends them looking in the wrong place.
+            floors = [e for e in errs if "coarsest mesh" in e]
+            if floors and len(floors) == len([e for e in errs
+                                              if "skipped" not in e]):
+                # Each entry reads "<rung>: BudgetExceeded: <sentence>". Drop
+                # both prefixes: the rung name is noise here (every rung said
+                # the same thing) and the exception's class name is an
+                # implementation detail the reader cannot act on.
+                why = floors[-1].split("BudgetExceeded: ")[-1].rstrip(". ")
+                raise RuntimeError(
+                    "this solid is too finely featured for this server to "
+                    "solve — " + why
+                    + ". Simplify the small features (suppress fillets, gear "
+                      "teeth or a bolt circle), or analyse it as a plate "
+                      "instead of a solid.")
             raise RuntimeError(
                 "volume meshing failed at every setting. Attempts -- "
                 + " | ".join(errs))
@@ -374,10 +465,12 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
     if _mkl_spsolve()[0] is None:
         target_tets = min(target_tets, TARGET_TETS_SLOW)
         extra["solver_note"] = (
-            "No PARDISO on this machine, so the mesh is held to about "
+            "No PARDISO on this machine, so the mesher is ASKED for about "
             f"{target_tets:,} elements — SuperLU's memory grows faster than "
             "the element count, and a bigger mesh is not a slow answer, it is "
-            "no answer at all.")
+            "no answer at all. A part whose small faces force more than that "
+            "gets what it forces, and is solved with linear elements instead; "
+            "the mesh note below says when that happened.")
 
     if name.endswith(".step") or name.endswith(".stp"):
         nodes_mm, tets, _mesh_note = _mesh_step(data, target_tets)

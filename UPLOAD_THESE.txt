@@ -1,0 +1,33 @@
+CADAI — mesh-budget and region-hint fixes
+=========================================
+
+Four files. Drop them over the same paths in ~/CADAI-cloud, then push.
+
+  app/vol_worker.py     <- the element-count floor, and what refuses a mesh
+  app/analysis3d.py     <- the three bugs in last time's 10-second code
+  app/fem3d.py          <- unchanged since the last bundle (region solver)
+  app/main.py           <- unchanged since the last bundle (region validation)
+  static/index.html     <- the region sketch hint now stays on screen
+
+In Cloud Shell:
+
+  cd ~/CADAI-cloud
+  unzip -o ~/CADAI_budget.zip
+  git add -A
+  git commit -m "accept the element-count floor; fix the mesh deadline"
+  git push
+
+Cloud Build picks it up on push to main. Give it about three minutes, then
+Ctrl-Shift-R on the CADAI tab (not the Cloud Shell tab).
+
+What to expect on the gear that was failing
+-------------------------------------------
+It analyses. The result carries a note saying the solid would not mesh as
+finely as asked, because its teeth force a minimum element count, and that
+the peak at small features is approximate. That note is the truth about the
+part, not a failure.
+
+A part so finely featured that even its coarsest mesh is past what the server
+can factorise now says exactly that, and suggests suppressing the small
+features or using the plate path -- instead of "volume meshing failed at
+every setting", which pointed at the wrong thing.
