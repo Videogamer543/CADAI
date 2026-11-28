@@ -127,13 +127,20 @@ def run(data: bytes, *, material="Aluminum 6061-T6", mode="structural",
         load_case="cantilever", orientation="horizontal", load=500.0,
         do_pocketing=False, px_per_mm=None, rib_mm=3.0, density="normal",
         max_area=None, thickness_mm=6.35, adapt=True,
-        mesh_density="standard", picks=None):
+        mesh_density="standard", picks=None, polygons=None):
     """`density` is the POCKETING density (how much material comes off).
     `mesh_density` is how finely the part is cut into triangles for the solve
     -- "draft", "standard", "fine" or "ultra". They are unrelated knobs that
     unfortunately both wanted the word "density", so both keep their own name.
     """
-    exterior, holes, size = extract_polygons(data)
+    # CHANGED 2026-11-28: `polygons` = (exterior, holes, (W, H)) supplied by
+    # the caller. STEP files now arrive this way, cut exactly from the solid
+    # by app/step_exact.py; only images still have their outline traced from
+    # pixels here.
+    if polygons is not None:
+        exterior, holes, size = polygons
+    else:
+        exterior, holes, size = extract_polygons(data)
     W, H = size
     mat = materials.get(material)
     tgt_tris, cap_tris = density_preset(mesh_density)

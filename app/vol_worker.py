@@ -52,6 +52,12 @@ import numpy as np
 # recovery). Facet tolerance default is 0.1; smaller means gmsh is slower to
 # declare two facets overlapping.
 STRATEGIES = (
+    # ADDED 2026-11-28: the graded rung, tried first. Seventh field = graded.
+    # Fine elements on every curved face (bores, fillets), sized from that
+    # face's own radius, growing to coarse in open stock. See _graded_fields.
+    # The uniform rungs below are unchanged and still catch anything this one
+    # cannot mesh.
+    ("graded",                  0,  1, 0.22, 0.1, False, True),
     ("standard",               12,  1, 0.22, 0.1),
     ("HXT boundary recovery",  12, 10, 0.22, 0.1),
     ("relaxed overlap test",   12, 10, 0.35, 0.02),
@@ -114,6 +120,220 @@ def _harvest(gmsh):
         return np.zeros((0, k), np.int64)
 
     return coords, conn(3, 4, 4), conn(2, 2, 3)   # tets: 4-node, surf: 3-node
+
+
+# ---- graded sizing (ADDED 2026-11-28) -------------------------------------
+#
+# Why: a uniform mesh spends its element budget evenly, so a 10 mm bore in a
+# 200 mm plate gets a handful of elements around it and the peak at its rim
+# reads low. Measured on a 200 x 50 x 6.35 plate with a 10 mm hole in tension,
+# P2 tets, against the Heywood reference of 9.89 MPa:
+#
+#     uniform,  4,240 tets   -17.1%   (after the true-peak fix in fem3d.py)
+#     graded,   4,903 tets    -4.8%   h at the bore = r/5
+#     graded,   8,101 tets    -1.8%   h at the bore = r/10
+#     graded,  20,070 tets    -1.2%   h at the bore = r/20
+#
+# and graded meshing took 0.2-1.0 s, not the seconds a uniform ladder spends.
+# Stress concentrations live on curved faces, so that is where the elements go.
+
+# Element size on a curved face, as a fraction of that face's radius. r/10 is
+# the measured knee: below it the peak stops moving much, above it the error
+# grows quickly. The budget loop in _attempt scales this when a part with
+# many small features would blow the element budget.
+GRADED_K = 0.10
+# How far the fine zone reaches from the face, in radii, before it has grown
+# back to the far-field size. A concentration decays over about one radius.
+GRADED_REACH = 3.0
+# Tets per h^3 of volume under a background size field, measured: predicted
+# against actual counts on two plates at three sizings each gave ratios of
+# 3.47-3.74 to the 1.5 that _attempt uses for gmsh's default sizing, so
+# 1.5 * 3.6. With this the predictor lands the first pass within ~15%.
+TETS_PER_H3 = 5.4
+
+
+def _curved_faces(gmsh):
+    """[(face_tag, radius_mm, area_mm2)] for every non-planar face, radius
+    from its largest principal curvature sampled on a small grid of the face."""
+    out = []
+    for _, tag in gmsh.model.getEntities(2):
+        try:
+            if gmsh.model.getType(2, tag) == "Plane":
+                continue
+            lo, hi = gmsh.model.getParametrizationBounds(2, tag)
+            us = np.linspace(lo[0], hi[0], 5)[1:-1]
+            vs = np.linspace(lo[1], hi[1], 5)[1:-1]
+            uv = [c for u in us for v in vs for c in (u, v)]
+            kmax = 0.0
+            try:
+                cmax, cmin, _, _ = gmsh.model.getPrincipalCurvatures(tag, uv)
+                kmax = float(np.max(np.abs(np.concatenate([cmax, cmin]))))
+            except Exception:
+                kmax = float(np.max(np.abs(gmsh.model.getCurvature(2, tag, uv))))
+            if kmax > 1e-9:
+                try:
+                    area = float(gmsh.model.occ.getMass(2, tag))
+                except Exception:
+                    area = 0.0
+                out.append((tag, 1.0 / kmax, area))
+        except Exception:
+            continue                      # one odd face must not sink the mesh
+    return out
+
+
+def _graded_fields(gmsh, curved, h_far, k, h_floor):
+    """Background size field: Min over one Distance+Threshold per size bucket.
+
+    Faces are bucketed by target size (ratio 1.3 between buckets) so a part
+    with a hundred holes builds a dozen fields, not a hundred.
+    """
+    f = gmsh.model.mesh.field
+    for old in list(f.list()):            # fields from a previous budget pass
+        f.remove(old)
+    buckets = {}
+    for tag, r, _a in curved:
+        h = float(np.clip(k * r, h_floor, h_far))
+        if h >= 0.98 * h_far:
+            continue                      # big gentle curves need nothing extra
+        key = int(np.floor(np.log(h) / np.log(1.3)))
+        b = buckets.setdefault(key, {"tags": [], "h": h, "r": r})
+        b["tags"].append(tag)
+        b["h"] = min(b["h"], h)
+        b["r"] = max(b["r"], r)
+    ths = []
+    for b in buckets.values():
+        d = f.add("Distance")
+        f.setNumbers(d, "SurfacesList", b["tags"])
+        f.setNumber(d, "Sampling", 30)
+        th = f.add("Threshold")
+        f.setNumber(th, "InField", d)
+        f.setNumber(th, "SizeMin", b["h"])
+        f.setNumber(th, "SizeMax", h_far)
+        f.setNumber(th, "DistMin", 0.0)
+        f.setNumber(th, "DistMax", GRADED_REACH * b["r"] + 5.0 * b["h"])
+        ths.append(th)
+    if not ths:
+        return None
+    mn = f.add("Min")
+    f.setNumbers(mn, "FieldsList", ths)
+    f.setAsBackgroundMesh(mn)
+    return mn
+
+
+def _estimate_tets(curved, vol, h_far, k, h_floor):
+    """Predicted element count for a graded mesh, BEFORE meshing it.
+
+    Why: on a 300 x 100 plate with 24 small bores, guessing and correcting
+    took four passes -- 490,972 -> 77,475 -> 17,989 -> 10,756 tets -- and 50 s,
+    because a pass at half a million elements is slow in itself. Predicting
+    lets the first pass land near the budget.
+
+    Model: far field at 1.5 * V / h_far^3 (the same empirical constant
+    _attempt uses), plus, for each curved face, the extra elements in the zone
+    where the size ramps linearly from h to h_far. The zone around a face of
+    area A at distance d has volume about A * (1 + d/r) dd -- the annulus
+    around a bore. Overlapping zones are double counted, which errs coarse.
+    """
+    n = TETS_PER_H3 * vol / h_far ** 3
+    for _t, r, area in curved:
+        h = float(np.clip(k * r, h_floor, h_far))
+        if h >= 0.98 * h_far or area <= 0:
+            continue
+        reach = GRADED_REACH * r + 5.0 * h
+        d = np.linspace(0.0, reach, 40)
+        hd = h + (h_far - h) * d / reach
+        dv = area * (1.0 + d / r)
+        extra = TETS_PER_H3 * dv * (1.0 / hd ** 3 - 1.0 / h_far ** 3)
+        n += float(np.trapezoid(extra, d) if hasattr(np, "trapezoid")
+                   else np.trapz(extra, d))
+    return n
+
+
+def _attempt_graded(gmsh, path, target_tets, alg3d, facet_tol, max_accept=0):
+    """The graded rung. Same contract as _attempt."""
+    gmsh.open(path)
+    gmsh.model.occ.synchronize()
+    xa, ya, za, xb, yb, zb = gmsh.model.getBoundingBox(-1, -1)
+    spans = sorted([xb - xa, yb - ya, zb - za])
+    try:
+        vol = sum(max(0.0, gmsh.model.occ.getMass(3, t))
+                  for _, t in gmsh.model.getEntities(3))
+    except Exception:
+        vol = 0.0
+    vol = vol or max(1e-9, spans[0] * spans[1] * spans[2])
+    target = max(1000, int(target_tets))
+
+    # Far-field size: about 40% of the budget goes to open stock, the rest to
+    # the graded zones. Never coarser than 3/4 of the thin direction. Quadratic
+    # tets carry a linear stress through their depth, which is what bending
+    # through a plate is, so they do not need the three layers linear tets do;
+    # a tighter clamp (t/2) put a 200 x 50 x 6.35 plate at 10,000 elements of
+    # open stock alone, over the whole budget before a single bore was refined.
+    h_far = (TETS_PER_H3 * vol / (0.4 * target)) ** (1.0 / 3.0)
+    h_far = min(h_far, max(0.75 * spans[0], 1e-6))
+    curved = _curved_faces(gmsh)
+
+    gmsh.option.setNumber("Mesh.Algorithm", 6)
+    gmsh.option.setNumber("Mesh.Algorithm3D", alg3d)
+    gmsh.option.setNumber("Mesh.Optimize", 1)
+    gmsh.option.setNumber("Mesh.AngleToleranceFacetOverlap", facet_tol)
+    # The background field is the only size authority on this rung.
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+
+    cap = int(max(target * 1.6, target + 2000))
+    ceiling = int(max(0, max_accept))
+    k = GRADED_K
+    # Pick k from the prediction first: the finest sizing (smallest k, never
+    # finer than GRADED_K) whose predicted count fits the budget. Bisection on
+    # a log scale -- the count falls monotonically as k grows.
+    def pick_k(goal, hf):
+        if _estimate_tets(curved, vol, hf, GRADED_K, hf / 25.0) <= goal:
+            return GRADED_K
+        lo, hi = np.log(GRADED_K), np.log(1.0)
+        for _ in range(30):
+            mid = 0.5 * (lo + hi)
+            if _estimate_tets(curved, vol, hf, np.exp(mid), hf / 25.0) > goal:
+                lo = mid
+            else:
+                hi = mid
+        return float(np.exp(hi))
+
+    k = pick_k(target, h_far)
+    best = best_n = None
+    for _ in range(4):
+        h_floor = h_far / 25.0
+        gmsh.model.mesh.clear()
+        _graded_fields(gmsh, curved, h_far, k, h_floor)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", h_far)
+        gmsh.option.setNumber("Mesh.MeshSizeMin", h_floor)
+        gmsh.model.mesh.generate(3)
+        n = _count_tets(gmsh)
+        if not n:
+            raise RuntimeError("no tetrahedra produced")
+        if best_n is None or abs(n - target) < abs(best_n - target) \
+                or (best_n > cap and n < best_n):
+            best_n, best = n, _harvest(gmsh)
+        if n <= cap:
+            break
+        # Over budget. The prediction was off for this part by n / est, so
+        # re-pick k against a goal corrected by that same factor -- the graded
+        # zones keep their shape and the bores stay the finest thing in the
+        # mesh. Only when k has nothing left to give does the far field grow.
+        est = _estimate_tets(curved, vol, h_far, k, h_far / 25.0)
+        goal = target * est / max(n, 1)
+        k_new = pick_k(goal, h_far)
+        if k_new >= 0.999 or k_new <= k * 1.01:
+            h_far *= float(np.clip((n / float(target)) ** (1.0 / 3.0), 1.1, 2.2))
+        k = max(k_new, k * 1.1)
+    coords, tets, surf = best
+    n_tets = int(tets.shape[0])
+    if ceiling and n_tets > ceiling:
+        raise BudgetExceeded(
+            "the coarsest mesh this solid accepts is %d tetrahedra; this "
+            "server can factorise %d" % (n_tets, ceiling))
+    return coords, tets, surf, n_tets, cap
 
 
 def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False,
@@ -267,11 +487,17 @@ def build(path, target_tets=16000, strategy=0, max_accept=0):
     spec = STRATEGIES[max(0, min(int(strategy), len(STRATEGIES) - 1))]
     label, curv, alg3d, minf, tol = spec[:5]
     heal = bool(spec[5]) if len(spec) > 5 else False
+    graded = bool(spec[6]) if len(spec) > 6 else False     # ADDED 2026-11-28
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
-        coords, tets, surf, n_tets, cap = _attempt(
-            gmsh, path, target_tets, curv, alg3d, minf, tol, heal, max_accept)
+        if graded:
+            coords, tets, surf, n_tets, cap = _attempt_graded(
+                gmsh, path, target_tets, alg3d, tol, max_accept)
+        else:
+            coords, tets, surf, n_tets, cap = _attempt(
+                gmsh, path, target_tets, curv, alg3d, minf, tol, heal,
+                max_accept)
     finally:
         gmsh.finalize()
 

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -95,12 +96,65 @@ MESH_RUNG_MIN_S = float(os.environ.get("CADAI_MESH_RUNG_MIN", "100"))
 # useful than, "volume meshing failed at every setting".
 MAX_ACCEPT_TETS = int(MAX_P2_DOFS / 3.0 * 3.5)
 
+# ADDED 2026-11-28 -- budgets when the AMG solver (fem3d._amg_solve) is
+# available but PARDISO is not, which is the Cloud Run image. CG + AMG does not
+# build a factor, so its memory stays near the size of the matrix and the
+# SuperLU ceilings above no longer apply. Measured on this solver with the
+# graded mesh, plate with a 10 mm hole:
+#
+#     tets     solve (assembly + CG)   peak error
+#     4,903      3.1 s                   -4.8%
+#     8,101      5.8 s                   -1.8%
+#    12,437     11.5 s                   -1.7%
+#
+# 8,000 is the budget that lands the click-to-map time in 5-10 s with the peak
+# within about 2%. The dof ceiling is where even AMG stops being a web request.
+TARGET_TETS_AMG = int(os.environ.get("CADAI_3D_TARGET_TETS_AMG", "8000"))
+MAX_P2_DOFS_AMG = int(os.environ.get("CADAI_3D_MAX_DOFS_AMG", "160000"))
+
+
+def _budget(target_tets=TARGET_TETS):
+    """(target_tets, max_p2_dofs, max_accept_tets, superlu_only) for this
+    machine. ADDED 2026-11-28: one function, so /api/premesh and the real
+    analysis ask for the same budget and therefore hit the same cache key."""
+    from .fem3d import _mkl_spsolve
+    if _mkl_spsolve()[0] is not None:
+        return target_tets, MAX_P2_DOFS, MAX_ACCEPT_TETS, False
+    if _have_amg():
+        return (min(target_tets, TARGET_TETS_AMG), MAX_P2_DOFS_AMG,
+                int(MAX_P2_DOFS_AMG / 3.0 * 3.5), False)
+    return (min(target_tets, TARGET_TETS_SLOW), MAX_P2_DOFS,
+            MAX_ACCEPT_TETS, True)
+
+
+def premesh(data: bytes) -> int:
+    """Mesh a STEP solid into the cache ahead of the analysis. Returns the
+    element count. ADDED 2026-11-28, called by /api/premesh."""
+    target, _p2, accept, _slow = _budget(TARGET_TETS)
+    _nodes, tets, _note = _mesh_step(data, target, accept)
+    return int(np.asarray(tets).shape[0])
+
+
+def _have_amg():
+    try:
+        import pyamg  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+_INFLIGHT = {}
+_INFLIGHT_LOCK = threading.Lock()
+
 
 def _cache_key(data: bytes, target_tets: int):
     import hashlib
     h = hashlib.sha256()
     h.update(data)
     h.update(b"|%d" % int(target_tets))
+    # ADDED 2026-11-28: mesher version, so a mesh cached by the old uniform
+    # ladder is never handed back as if the graded mesher had built it.
+    h.update(b"|graded-v1")
     return h.hexdigest()[:32]
 
 
@@ -143,7 +197,8 @@ def _cache_put(key, nodes, tets, note):
         pass                            # a cache that fails must not fail a solve
 
 
-def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
+def _mesh_step(data: bytes, target_tets: int = TARGET_TETS,
+               max_accept: int = MAX_ACCEPT_TETS):
     """STEP bytes → (nodes_mm, tets). Runs gmsh out of process.
 
     The scratch directory is created and removed by hand rather than with
@@ -180,6 +235,30 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
     hit = _cache_get(key)
     if hit is not None:
         return hit
+    # ADDED 2026-11-28: one mesher per part. /api/premesh starts meshing on
+    # upload; if Analyze is pressed before it finishes, wait for that mesh
+    # instead of building the same one twice on the same CPU.
+    with _INFLIGHT_LOCK:
+        ev = _INFLIGHT.get(key)
+        owner = ev is None
+        if owner:
+            ev = _INFLIGHT[key] = threading.Event()
+    if not owner:
+        ev.wait(timeout=300)
+        hit = _cache_get(key)
+        if hit is not None:
+            return hit
+        # the other attempt failed; fall through and try ourselves
+    try:
+        return _mesh_step_uncached(data, target_tets, max_accept, key)
+    finally:
+        if owner:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT.pop(key, None)
+            ev.set()
+
+
+def _mesh_step_uncached(data, target_tets, max_accept, key):
 
     td = tempfile.mkdtemp(prefix="stressviz_vol_")
     try:
@@ -258,7 +337,7 @@ def _mesh_step(data: bytes, target_tets: int = TARGET_TETS):
                 # endpoint -- no ladder, no fallback, no readable message.
                 r = subprocess.run(
                     [sys.executable, "-m", "app.vol_worker", sp, out,
-                     str(tgt), str(i), str(MAX_ACCEPT_TETS)],
+                     str(tgt), str(i), str(int(max_accept))],
                     cwd=root, env=env, capture_output=True, timeout=budget)
             except subprocess.TimeoutExpired:
                 spent.append((STRATEGIES[i][0], time.time() - t0))
@@ -462,8 +541,8 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
     # machine without PARDISO gets a coarser mesh rather than a four-minute
     # wait. 9k tets still resolves the bores and the neutral plane; it just
     # reports peak stress a couple of percent differently.
-    if _mkl_spsolve()[0] is None:
-        target_tets = min(target_tets, TARGET_TETS_SLOW)
+    target_tets, max_p2, max_accept, slow = _budget(target_tets)
+    if slow:
         extra["solver_note"] = (
             "No PARDISO on this machine, so the mesher is ASKED for about "
             f"{target_tets:,} elements — SuperLU's memory grows faster than "
@@ -473,7 +552,7 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
             "the mesh note below says when that happened.")
 
     if name.endswith(".step") or name.endswith(".stp"):
-        nodes_mm, tets, _mesh_note = _mesh_step(data, target_tets)
+        nodes_mm, tets, _mesh_note = _mesh_step(data, target_tets, max_accept)
         if _mesh_note:
             extra["mesh_note"] = _mesh_note
         extra["geometry_source"] = "STEP solid (true 3D geometry)"
@@ -508,13 +587,13 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
     # catch and nothing writes to the log.
     n_nodes = int(np.asarray(nodes_mm).shape[0])
     est_dofs = int(P2_DOFS_PER_NODE * n_nodes)
-    quadratic = est_dofs <= MAX_P2_DOFS
+    quadratic = est_dofs <= max_p2
     extra["mesh_tets"] = int(np.asarray(tets).shape[0])
     extra["est_p2_dofs"] = est_dofs
     if not quadratic:
         extra["element_note"] = (
             f"This mesh came back at {n_nodes:,} nodes, about {est_dofs:,} "
-            f"quadratic unknowns, past the {MAX_P2_DOFS:,} this server can "
+            f"quadratic unknowns, past the {max_p2:,} this server can "
             "factorise. Solved with linear tetrahedra instead. Linear tets are "
             "stiff in bending, so treat the peak stress as an underestimate "
             "and the deflection as optimistic — the shape of the field is "

@@ -28,6 +28,7 @@ times the degrees of freedom of P1 on the same mesh, so the mesh is sized to
 keep the total solvable rather than the element count impressive.
 """
 from __future__ import annotations
+import os
 import numpy as np
 from scipy.sparse.linalg import spsolve
 from skfem import (
@@ -204,11 +205,83 @@ def _mkl_spsolve():
         return None, None
 
 
-def _linsolve(K, f, D):
+def _rigid_modes(basis):
+    """Six rigid-body modes (3 translations, 3 rotations) at every dof.
+
+    ADDED 2026-11-28 for the AMG solver below. Smoothed-aggregation multigrid
+    needs to be told what the "free" motions of an elastic body are -- the
+    near-nullspace -- or it converges like plain Jacobi. Built from the dof
+    locations and from which displacement component each dof carries. The
+    component comes from scikit-fem's own dof tables (nodal_dofs, edge_dofs:
+    one row per component for an ElementVector), not from an assumed ordering.
+    """
+    X = np.asarray(basis.doflocs, float)               # (3, ndofs)
+    comp = np.full(X.shape[1], -1, int)
+    for table in ("nodal_dofs", "edge_dofs", "facet_dofs", "interior_dofs"):
+        tab = np.asarray(getattr(basis, table, np.empty((0, 0))))
+        if tab.size and tab.shape[0] == 3:
+            for c in range(3):
+                comp[tab[c]] = c
+    if (comp < 0).any():
+        return None
+    x = X - X.mean(axis=1, keepdims=True)
+    B = np.zeros((X.shape[1], 6))
+    for c in range(3):
+        B[comp == c, c] = 1.0                           # translations
+    # rotations: about z (-y, x, 0), about x (0, -z, y), about y (z, 0, -x)
+    m0, m1, m2 = comp == 0, comp == 1, comp == 2
+    B[m0, 3] = -x[1, m0]; B[m1, 3] = x[0, m1]          # about z
+    B[m1, 4] = -x[2, m1]; B[m2, 4] = x[1, m2]          # about x
+    B[m2, 5] = -x[0, m2]; B[m0, 5] = x[2, m0]          # about y
+    return B
+
+
+def _amg_solve(sysm, basis):
+    """Conjugate gradients preconditioned by smoothed-aggregation AMG.
+
+    ADDED 2026-11-28. SuperLU factorises the whole matrix, and its memory and
+    time grow much faster than the mesh -- 8,100 P2 tets took 11 s and that is
+    what kept the 3D path off a 5-10 s target. CG + AMG never forms a factor:
+    memory stays near the size of the matrix and time grows close to linearly.
+    Optional like PARDISO: no pyamg, or no convergence, falls through to
+    SuperLU, so a bad wheel can never make the answer wrong, only slower.
+    """
+    try:
+        import pyamg
+        from scipy.sparse.linalg import cg
+    except Exception:
+        return None
+    A, b, I = sysm[0].tocsr(), np.asarray(sysm[1], float), sysm[3]
+    B = _rigid_modes(basis)
+    if B is None:
+        return None
+    B = B[I]
+    # coarse_solver="splu": pyamg's default forms a DENSE pseudo-inverse of
+    # the coarsest level, which was 4 of the 10.7 s on a 70k-dof plate. A
+    # sparse LU there gives the same answer (rel. diff 4e-10) in 5.8 s.
+    ml = pyamg.smoothed_aggregation_solver(A, B=B, max_coarse=500,
+                                           coarse_solver="splu")
+    M = ml.aspreconditioner(cycle="V")
+    # rtol 1e-7: measured against a 1e-11 reference on the same plate, the
+    # displacement error was 1.3e-9 of the largest displacement -- six orders
+    # of magnitude below anything the stress map can show -- and it saves a
+    # further ~1 s over 1e-9.
+    try:
+        x, info = cg(A, b, rtol=1e-7, maxiter=800, M=M)
+    except TypeError:                                   # scipy < 1.12
+        x, info = cg(A, b, tol=1e-7, maxiter=800, M=M)
+    if info != 0 or not np.all(np.isfinite(x)):
+        return None
+    return x
+
+
+def _linsolve(K, f, D, basis=None):
     """Solve K u = f with the essential dofs in D held at zero.
 
     Ordered fastest-first with a fallback at every step, because the machine
     this ships to is a Windows laptop with whatever wheels happened to install.
+    CHANGED 2026-11-28: AMG-preconditioned CG is tried after PARDISO and
+    before SuperLU (see _amg_solve).
     """
     sysm = condense(K, f, D=D)
     ps, name = _mkl_spsolve()
@@ -219,6 +292,15 @@ def _linsolve(K, f, D):
             u[sysm[3]] = ps(A, np.asarray(sysm[1], float))
             if np.all(np.isfinite(u)):
                 return u, name
+        except Exception:
+            pass
+    if basis is not None:
+        try:
+            x = _amg_solve(sysm, basis)
+            if x is not None:
+                u = np.zeros(K.shape[0])
+                u[sysm[3]] = x
+                return u, "CG + AMG (pyamg)"
         except Exception:
             pass
     return solve(*sysm), "SuperLU (scipy)"
@@ -755,7 +837,7 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
                 load_nodes[idx] = True
             applied = "lumped nodal (no facets found)"
 
-    u, solver_name = _linsolve(K, f, D)
+    u, solver_name = _linsolve(K, f, D, basis=basis)
 
     nd = basis.nodal_dofs
     disp = np.sqrt(sum(u[nd[i]] ** 2 for i in range(3)))
@@ -785,9 +867,61 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
         return v + 0.0 * w.x[0]
 
     M = asm(mass, sbasis)
-    vm_node = spsolve(M.tocsr(), asm(rhs, sbasis, vm=vmq))
-    vm_node = np.clip(np.nan_to_num(vm_node), 0.0,
-                      float(vmq.max()) if vmq.size else 0.0)
+    vm_node = None
+    if quadratic and os.environ.get("CADAI_STRESS_P2", "1") != "0":
+        # CHANGED 2026-11-28: recover nodal stress from a QUADRATIC projection
+        # of the six stress components, then take von Mises at the vertices.
+        # The old path projected von Mises itself onto LINEAR nodal values. A
+        # P2 displacement gives a stress that varies linearly inside each
+        # element, and a linear continuous fit of that smooths the rim of a
+        # bore downward -- the peak is exactly where the fit is worst. Fitting
+        # the components (von Mises is not linear in them, so projecting it
+        # directly is a second error) on P2 keeps the gradient at the rim.
+        try:
+            from scipy.sparse.linalg import splu
+            # intorder 4: a P2 mass matrix integrates degree-4 products, and at
+            # order 2 it is badly under-integrated (tested on a smooth field:
+            # max error 22 on values of order 3). The stress is re-evaluated
+            # at the same order-4 points so the right-hand side matches.
+            q2 = Basis(m, ElementTetP2(), intorder=4)
+            g4 = Basis(m, e, intorder=4).interpolate(u).grad
+            e4 = [[0.5 * (g4[i, j] + g4[j, i]) for j in range(3)]
+                  for i in range(3)]
+            tr4 = e4[0][0] + e4[1][1] + e4[2][2]
+
+            def s4(i, j):
+                return 2.0 * mu * e4[i][j] + (lam * tr4 if i == j else 0.0)
+            lu = splu(asm(mass, q2).tocsc())
+            vid = np.asarray(q2.nodal_dofs[0])
+            comp = {}
+            for key, (i, j) in (("xx", (0, 0)), ("yy", (1, 1)),
+                                ("zz", (2, 2)), ("xy", (0, 1)),
+                                ("yz", (1, 2)), ("zx", (2, 0))):
+                comp[key] = lu.solve(
+                    np.asarray(asm(rhs, q2, vm=s4(i, j))))[vid]
+            v = np.sqrt(np.maximum(
+                0.5 * ((comp["xx"] - comp["yy"]) ** 2
+                       + (comp["yy"] - comp["zz"]) ** 2
+                       + (comp["zz"] - comp["xx"]) ** 2)
+                + 3.0 * (comp["xy"] ** 2 + comp["yz"] ** 2
+                         + comp["zx"] ** 2), 0.0))
+            vm_node = np.zeros(N)
+            vm_node[:min(N, v.size)] = v[:N]
+        except Exception:
+            vm_node = None
+    cap_vm = float(vmq.max()) if vmq.size else 0.0
+    if vm_node is None:
+        vm_node = spsolve(M.tocsr(), asm(rhs, sbasis, vm=vmq))
+    else:
+        # CHANGED 2026-11-28: the ceiling on the recovered field was the
+        # largest von Mises at any QUADRATURE point. Quadrature points sit
+        # inside elements, never on the surface, so at a bore -- where stress
+        # climbs steeply toward the rim -- that ceiling sits below the rim
+        # value and silently clipped the very peak this tool reports. The
+        # quadratic recovery is allowed to reach the rim; the ceiling stays
+        # only as a guard against a runaway fit (1.6x the interior maximum).
+        cap_vm = 1.6 * cap_vm
+    vm_node = np.clip(np.nan_to_num(vm_node), 0.0, cap_vm)
     vm_node = np.asarray(vm_node, float).ravel()[:N]
     if vm_node.size < N:
         vm_node = np.pad(vm_node, (0, N - vm_node.size))
@@ -843,7 +977,14 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
     clean, wts = vm_node[scale_set], wts_all[scale_set]
     ref = _wpercentile(clean, wts, REF_PCTL)
     peak_true = float(vm_node.max()) if vm_node.size else 0.0
-    peak_clean = _wpercentile(clean, wts, PEAK_PCTL)
+    # CHANGED (2026-11-28): the reported peak is the MAXIMUM of the field
+    # outside the clamp/load collars, not its 99.5th area percentile. This is
+    # the same fix app/fem.py got in "report true peak stress"; the solid path
+    # was missed. A hole's concentration is a tiny patch of surface, so any
+    # area percentile reports the plate around the rim instead of the rim.
+    # Measured on a 200 x 50 x 6.35 plate with a 10 mm hole in tension:
+    # percentile read 6.85 MPa against a reference of 9.89 MPa (-31%).
+    peak_clean = float(clean.max()) if clean.size else 0.0
     ref = ref if ref > 0 else (peak_true if peak_true > 0 else 1.0)
 
     vm_lin = np.clip(vm_node / ref, 0.0, 1.0)

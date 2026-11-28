@@ -852,6 +852,11 @@ function setFile(f){
     :'a photo carries no thickness — set it yourself';
   if(isStep){
     $('tab3d').style.display=''; tessellate(f);   // load the real 3D solid
+    // ADDED 2026-11-28: start building the volume mesh now, while supports and
+    // loads are being placed, so Analyze only has the solve left to do. Fire
+    // and forget -- the server caches the mesh by file hash, and if Analyze is
+    // pressed first it simply waits for this mesh rather than starting another.
+    premesh(f);
     // "2D plate" unchecked → it's a 3D part, so show 3D automatically
     // "2D plate" checked → it's a plate, keep the stress/pocketing view
   }
@@ -884,6 +889,16 @@ function setThickness(mm,why){
   const txt=v.toFixed(2)+' mm'+(st?' ≈ '+st+' stock':'')+' — '+why;
   if(n)n.textContent=txt;
   return ' · '+txt;
+}
+
+async function premesh(f){
+  const fd=new FormData(); fd.append('file',f);
+  try{
+    const r=await fetch('/api/premesh',{method:'POST',body:fd});
+    const d=await r.json();
+    if(d.ok && fileData===f) setStatusHint('Solid meshed ('
+      +d.tets.toLocaleString()+' elements, '+d.seconds+' s) — ready to analyse.');
+  }catch(e){ /* not fatal: Analyze will mesh it itself */ }
 }
 
 async function tessellate(f){
@@ -1404,7 +1419,7 @@ async function analyze3d(){
   // Clear it up front. A stale banner from the previous part sitting over a
   // fresh solve is worse than no banner at all.
   updateSfWarn(null); updateMeshWarn(null); clearError();
-  $('status').textContent='Meshing the solid + running 3D FEA… (this takes ~10–20 s)';
+  $('status').textContent='Running 3D FEA on the solid from the STEP file…';
   const fd=new FormData();
   fd.append('file',fileData);
   fd.append('material',$('material').value);
@@ -1435,7 +1450,8 @@ async function analyze3d(){
     updateMeshWarn(d);
     $('status').textContent=
       `${d.n_nodes.toLocaleString()} nodes · ${d.n_elems.toLocaleString()} tets · ${d.element}`
-      +` · ${d.linear_solver} · max deflection ${(d.max_disp_m*1000).toFixed(2)} mm`;
+      +` · ${d.linear_solver} · max deflection ${(d.max_disp_m*1000).toFixed(2)} mm`
+      +(d.elapsed_s!=null?` · ${d.elapsed_s} s`:'');   // ADDED: click-to-map time
     $('key3dFoot').innerHTML=
       esc(d.geometry_source)+'<br>loaded '+esc(d.load_dir_name)
       +' · '+esc(d.load_case)
@@ -1449,12 +1465,40 @@ async function analyze3d(){
 
 async function analyze(){
   if(!fileData)return;
+  // CHANGED 2026-11-28: a STEP file is ALWAYS analysed as the real solid read
+  // from the file (/api/analyze3d) -- never as a silhouette. With Pocketing on,
+  // the pocket plan is made afterwards from an exact mid-thickness cut of the
+  // same STEP, using the same supports and loads placed on the 3D view.
+  if(/\.(step|stp)$/i.test(fileData.name||'')){
+    if(!picksReady(PICKS3D, 'in the 3D Solid tab')) return;
+    solid3d=null;
+    // Both requests go out together: the pocket plan does not depend on the
+    // 3D solve, so waiting for one before starting the other only adds time.
+    const pocketReq = $('pocket').checked ? analyze2d(true, true) : null;
+    await analyze3d();
+    if(pocketReq) await pocketReq;
+    return;
+  }
   // Unchecked "Pocketing (2D plates)" means the part is not a plate, so it gets
   // a real volume solve rather than a plane-stress one painted onto a 3D shape.
   if(!$('pocket').checked){ return analyze3d(); }
-  if(!picksReady(PICKS, 'on the stress map')) return;
-  solid3d=null;
-  $('run').disabled=true; updateSfWarn(null); updateMeshWarn(null); clearError(); $('status').textContent='Meshing + solving…';
+  return analyze2d(false);
+}
+
+// The plate solve + pocket plan. For an image: picks from the 2D map. For a
+// STEP (stepPocket=true): picks from the 3D view, mapped onto the plate by the
+// server, and the 3D stress map stays on screen -- the plan opens in its tab.
+async function analyze2d(stepPocket, concurrent){
+  if(!stepPocket && !picksReady(PICKS, 'on the stress map')) return;
+  // When sent alongside the 3D solve, wait for the 3D result before touching
+  // the screen, so the two never fight over the status line or the view.
+  const waitFor3d = async () => {
+    if(!concurrent) return;
+    for(let i=0;i<1200 && $('run').disabled;i++) await new Promise(r=>setTimeout(r,100));
+  };
+  if(!stepPocket) solid3d=null;
+  if(!concurrent) $('run').disabled=true;
+  if(!stepPocket){ updateSfWarn(null); updateMeshWarn(null); clearError(); $('status').textContent='Meshing + solving…'; }
   const fd=new FormData();
   fd.append('file',fileData);
   fd.append('material',$('material').value);
@@ -1473,14 +1517,18 @@ async function analyze(){
   // Only the fields the solver needs. `dir` and `label` are the browser's own
   // bookkeeping for redrawing and for the list, and sending them would invite
   // someone to start believing them on the server.
-  if(PICKS.length) fd.append('picks', JSON.stringify(picksForPost()));
+  if(stepPocket){
+    if(PICKS3D.length) fd.append('picks3d', JSON.stringify(picks3dForPost()));
+  } else if(PICKS.length) fd.append('picks', JSON.stringify(picksForPost()));
+  if(stepPocket && !concurrent) $('status').textContent+=' · making the pocket plan from the exact outline…';
   try{
     const r=await fetch('/api/analyze',{method:'POST',body:fd});
+    await waitFor3d();
     if(!r.ok){showError(await r.text(), r.status, r.statusText);return}
     const d=await r.json(); lastData=d;
     // Reflect what the solver used, not what was typed. On a STEP these differ
     // whenever the file disagrees with the box, and the file wins.
-    setThickness(d.thickness_mm, d.thickness_source||'used for this solve');
+    if(!stepPocket) setThickness(d.thickness_mm, d.thickness_source||'used for this solve');
     render(d);
     if(d.pocket_png_data){
       const im=$('pocketImg');
@@ -1497,16 +1545,33 @@ async function analyze(){
     const sf=d.safety_factor?(' · SF '+d.safety_factor.toFixed(1)+'×'):'';
     let saved=''; if(d.saved&&d.saved.dir)saved=' · 💾 '+d.saved.dir.split(/[\\/]/).slice(-1)[0];
     const fem=`${d.element||'P1'}${d.adaptive_pass?' · adaptive':''}`;
-    $('status').textContent=`${d.n_nodes} nodes · ${d.n_elems} elems · ${fem} · ${d.holes} holes${d.pocketing?(' · '+d.pocketing.n_pockets+' pockets ('+Math.round(d.pocketing.removable_frac*100)+'% off, '+d.pocketing.pattern+')'):''}${saved}`;
-    $('metaTop').textContent=`${d.material} · ${d.mode}`;
-    $('meta').innerHTML=`peak σ ${(d.peak_vm/1e6).toFixed(2)} MPa${sf}`+sfBasis(d);
-    updateSfWarn(d);
-    updateMeshWarn(d);
+    // For a STEP the peak, SF and warnings on screen belong to the 3D solve
+    // (the stress answer); the plate solve here only drives the pocket plan.
+    if(!stepPocket){
+      $('status').textContent=`${d.n_nodes} nodes · ${d.n_elems} elems · ${fem} · ${d.holes} holes${d.pocketing?(' · '+d.pocketing.n_pockets+' pockets ('+Math.round(d.pocketing.removable_frac*100)+'% off, '+d.pocketing.pattern+')'):''}${saved}${d.elapsed_s!=null?' · '+d.elapsed_s+' s':''}`;
+      $('metaTop').textContent=`${d.material} · ${d.mode}`;
+      $('meta').innerHTML=`peak σ ${(d.peak_vm/1e6).toFixed(2)} MPa${sf}`+sfBasis(d);
+      updateSfWarn(d);
+      updateMeshWarn(d);
+    }
     updateMeshNote(d);
-    drawLegend(d);
-    showView(d.pocket_png_data?'pocket':'stress');
+    if(stepPocket){
+      // Keep the 3D map (it is the stress answer for a STEP); the plan is one
+      // tab away. Its status line is appended, not substituted.
+      const g=d.geometry||{};
+      const warn=[g.warning,g.warning_bodies].concat(g.pick_notes||[]).filter(Boolean);
+      $('status').textContent=(solid3d?$('status').textContent.split(' · making')[0]+' · ':'')
+        +(d.pocketing?('pocket plan: '+d.pocketing.n_pockets+' pockets, '
+          +Math.round(d.pocketing.removable_frac*100)+'% off'):'pocket plan ready')
+        +(warn.length?' · ⚠ '+warn.join('; '):'');
+      if(solid3d){ drawLegend(solid3d); showView('3d'); }
+      else showView(d.pocket_png_data?'pocket':'stress');
+    } else {
+      drawLegend(d);
+      showView(d.pocket_png_data?'pocket':'stress');
+    }
   }catch(e){showError(e.message||String(e), 0, e.name||'')}
-  finally{$('run').disabled=false}
+  finally{ if(!concurrent) $('run').disabled=false; }
 }
 /* ---- load context: plain English → the fields below ---- */
 const CTX_LABEL={load_case:'load case',orientation:'load axis',load:'load',

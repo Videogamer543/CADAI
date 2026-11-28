@@ -321,10 +321,17 @@ async def analyze(
     # no nested types -- the alternative was a parallel JSON endpoint, and one
     # upload path that everything uses is worth a json.loads.
     picks: str = Form(""),
+    # ADDED 2026-11-28: for a STEP file the supports and loads are placed on
+    # the 3D solid, so they arrive in millimetres in model space (the same
+    # format /api/analyze3d takes) and are mapped onto the plate here.
+    picks3d: str = Form(""),
 ):
     data = await limits.read_capped(file)
     name = (file.filename or "").lower()
     px_per_mm = None
+    polygons = None               # exact outline, set for STEP files below
+    _geo = None                   # notes about that outline, for the payload
+    _t_start = __import__("time").time()
     thickness_mm = thickness_mm_in if thickness_mm_in > 0 else 6.35
     # Where the number the solver actually used came from. Returned on every
     # payload, including the boring case, because "6.35" on screen means two
@@ -353,92 +360,77 @@ async def analyze(
         except Exception as e:
             ctx = {"text": load_context.strip()[:1000], "error": str(e)}
 
-    # STEP files: tessellate → thin-axis silhouette → same FEM pipeline
+    # STEP files -- CHANGED 2026-11-28.
+    #
+    # Old: tessellate the solid into ~150k display triangles, rasterise a
+    # silhouette at 16 px/mm, trace contours back out of the picture. Circles
+    # arrived as traced polygons (the app's curved-case error), and on a
+    # 28-hole plate the tessellation alone was 14.2 s of a 19.4 s analysis.
+    #
+    # New: app/step_exact.py cuts the solid at mid-thickness with
+    # OpenCASCADE and returns the CAD's own curves, sampled to a 5 micron
+    # chord tolerance -- about 0.3 s. No tessellation and no raster: the
+    # outline comes from the file itself. The stress map the user sees for a
+    # STEP file is the 3D solid solve (/api/analyze3d); this endpoint now
+    # only runs for STEP when pocketing is on, because a pocket plan is a
+    # plate operation that needs a flat outline.
     if name.endswith(".step") or name.endswith(".stp"):
-        # Finer mesh + no decimation for the 2D path: decimation deletes
-        # triangles, which punches false gaps in the silhouette, and a coarse
-        # mesh rounds small bores away before they're ever rasterized.
-        #
-        # But "fine" is a request, not a promise. tessellate() runs gmsh in a
-        # SUBPROCESS, and a subprocess that is killed -- out of memory on a
-        # small container, or past its wall clock on a part with many curved
-        # faces -- comes back as "gmsh worker failed" with no hint that the
-        # cause was resources rather than geometry. The old code then wrapped
-        # that in "STEP could not be read as a 2D plate", which blames the
-        # plate detector for something the plate detector never did, and told
-        # the user to untick 2D plates -- throwing away the pocketing on a part
-        # that is a perfectly good plate.
-        #
-        # So: try fine, and on failure step down instead of giving up. A 1.5 mm
-        # deflection silhouette is worse than a 0.45 mm one -- small bores lose
-        # a little diameter -- but it is enormously better than no answer, and
-        # the payload says which rung was used so a degraded run never passes
-        # itself off as a clean one.
-        # Caps lowered when app/step_worker.py gained curvature-based sizing.
-        # The fine size factors existed to stop small bores rounding away, and
-        # curvature now does that job directly and far more cheaply -- so the
-        # old 400k ceiling no longer buys silhouette quality, it just buys a
-        # rasterisation of a third of a million triangles.
-        _LADDER = ((0.45, 150000), (0.8, 100000), (1.5, 70000))
-        from .step3d import tessellate as tess, silhouette_png
         from starlette.concurrency import run_in_threadpool
-        t = None
-        _tess_note = None
-        _errs = []
-        for _i, (_defl, _cap) in enumerate(_LADDER):
-            try:
-                t = await run_in_threadpool(tess, data, _defl, _cap)
-                if _i:
-                    _tess_note = (f"tessellated at {_defl} mm deflection, not the "
-                                  f"usual {_LADDER[0][0]} mm — the finer mesh "
-                                  f"failed here, so small bores may read a little "
-                                  f"undersize")
-                break
-            except Exception as e:
-                _errs.append(f"{_defl} mm: {type(e).__name__}: {e}")
-        if t is None:
-            # Every rung failed. Report what actually happened, all of it, and
-            # only then suggest the 3D fallback -- the last rung is coarse
-            # enough that a genuine resource problem has usually cleared by
-            # then, so reaching here really does point at the geometry.
-            raise HTTPException(400,
-                "STEP could not be tessellated at any mesh density. Attempts — "
-                + " | ".join(_errs)
-                + ". If these say 'gmsh worker failed' the container most likely "
-                  "ran out of memory (deploy with --memory 2Gi); otherwise the "
-                  "geometry is the problem and unchecking 'Pocketing (2D plates)' "
-                  "will show it as a 3D solid instead.")
+        from . import step_exact
         try:
-            # The solid measures its own thickness, so that wins over anything
-            # typed — but say so, otherwise a stated "1/4 in" quietly vanishing
-            # looks like the text was ignored.
-            _typed_t = thickness_mm
-            # Without pocketing there is no pixel-cost argument for a coarse
-            # silhouette, and a curved edge traced out of one is where the
-            # remaining error on round features lives. See step3d.py.
-            data, px_per_mm, thickness_mm = silhouette_png(
-                t, target_ppm=(5.0 if pocketing else 16.0))
-            thickness_source = "measured from the STEP solid"
-            if _tess_note:
-                ctx.setdefault("detail", []).append(_tess_note)
-            if ctx.get("applied", {}).pop("thickness_mm", None) is not None:
-                ctx.setdefault("detail", []).append(
-                    f"thickness {thickness_mm:g} mm measured from the STEP solid "
-                    f"(overrides the {_typed_t:g} mm you wrote)")
+            info = await run_in_threadpool(step_exact.read_plate, data)
         except Exception as e:
-            # Tessellation worked, the silhouette did not. That IS the plate
-            # detector, so the 3D advice is the right advice here.
             raise HTTPException(400,
-                f"STEP tessellated fine but could not be flattened to a plate: "
-                f"{type(e).__name__}: {e}. Uncheck 'Pocketing (2D plates)' to "
-                f"view it as a 3D solid instead.")
+                f"Could not read this STEP as a flat plate: {e}. Pocketing "
+                f"needs a plate (two large parallel faces). The 3D stress map "
+                f"still works -- uncheck 'Pocketing (2D plates)'.")
+        if not info.get("is_plate"):
+            raise HTTPException(400,
+                f"This STEP is {info['thickness_mm']:.2f} mm thick, too thick "
+                f"for its size to be treated as a plate, so there is no pocket "
+                f"plan to make. The 3D stress map still works -- uncheck "
+                f"'Pocketing (2D plates)'.")
+        _typed_t = thickness_mm
+        exterior, holes, size, px_per_mm, frame = step_exact.to_pixels(
+            info, target_ppm=5.0)
+        polygons = (exterior, holes, size)
+        thickness_mm = round(float(info["thickness_mm"]), 4)
+        thickness_source = "measured from the STEP solid (exact)"
+        if ctx.get("applied", {}).pop("thickness_mm", None) is not None:
+            ctx.setdefault("detail", []).append(
+                f"thickness {thickness_mm:g} mm measured from the STEP solid "
+                f"(overrides the {_typed_t:g} mm you wrote)")
+        geo = {"source": "exact mid-thickness cut of the STEP solid",
+               "curve_types": info.get("curve_types", {}),
+               "chord_tol_mm": info.get("chord_tol_mm")}
+        a_mid = float(info.get("area_mid") or 0.0)
+        worst = max((abs(v - a_mid) / a_mid for v in
+                     info.get("area_levels", {}).values()), default=0.0) \
+            if a_mid > 0 else 0.0
+        if worst > step_exact.PRISM_TOL:
+            geo["warning"] = (
+                f"the cross-section changes through the thickness (up to "
+                f"{100 * worst:.0f}% in area -- chamfers, counterbores or "
+                f"blind pockets), so this 2D pocket plan uses the mid-"
+                f"thickness outline and is approximate; trust the 3D map")
+        if int(info.get("n_bodies_in_cut", 1)) > 1:
+            geo["warning_bodies"] = (
+                "the mid-thickness cut found more than one separate piece; "
+                "only the largest is used")
+        p3 = _parse_picks(picks3d, dims=3)
+        if p3:
+            mapped, pnotes = step_exact.map_picks(p3, frame, exterior, holes)
+            picks = __import__("json").dumps(mapped)
+            if pnotes:
+                geo["pick_notes"] = pnotes
+        _geo = geo
     try:
         res = analysis.run(
             data, material=material, mode=mode, load_case=load_case,
             orientation=orientation, load=load, do_pocketing=pocketing,
             rib_mm=rib_mm, density=density, mesh_density=mesh_density,
             px_per_mm=px_per_mm, thickness_mm=thickness_mm,
-            picks=_parse_picks(picks),
+            picks=_parse_picks(picks), polygons=polygons,
         )
     except Exception as e:
         import traceback
@@ -455,7 +447,11 @@ async def analyze(
     # as "this part cannot be pocketed" when the truth is "the mesh this plan
     # was drawn from is too coarse to trust". The UI shows it in amber.
     if name.endswith(".step") or name.endswith(".stp"):
-        res["tessellation_note"] = _tess_note
+        # The tessellation ladder is gone (see above), so there is never a
+        # degraded-tessellation note any more; the key stays for the UI.
+        res["tessellation_note"] = None
+        res["geometry"] = _geo
+    res["elapsed_s"] = round(__import__("time").time() - _t_start, 2)
     layers = res.pop("_pocket_layers", None)
     try:
         res["saved"] = save_outputs(res, res["image_size"],
@@ -496,6 +492,7 @@ async def analyze3d(
     to project one onto an arbitrary 3D body.
     """
     data = await limits.read_capped(file)
+    _t3d = __import__("time").time()          # ADDED 2026-11-28: timing line
     thickness_mm = thickness_mm_in if thickness_mm_in > 0 else 6.35
 
     ctx = {}
@@ -531,7 +528,35 @@ async def analyze3d(
     if ctx:
         res["load_context"] = ctx
     res["orientation"] = orientation
+    res["elapsed_s"] = round(__import__("time").time() - _t3d, 2)  # ADDED
     return JSONResponse(res)
+
+
+@app.post("/api/premesh")
+async def premesh(file: UploadFile = File(...)):
+    """ADDED 2026-11-28: build and cache the solid's volume mesh in advance.
+
+    The page calls this as soon as a STEP file is loaded, while the user is
+    still placing supports and loads, so that pressing Analyze only has the
+    solve left to do. It is a separate request rather than a background
+    thread because Cloud Run only guarantees CPU to an instance while a
+    request is in flight. The cache is keyed on the file's hash and the
+    element budget, so the real analysis picks the mesh up without asking.
+    """
+    data = await limits.read_capped(file)
+    name = (file.filename or "").lower()
+    if not (name.endswith(".step") or name.endswith(".stp")):
+        return JSONResponse({"ok": False, "reason": "not a STEP file"})
+    from starlette.concurrency import run_in_threadpool
+    from . import analysis3d
+    import time as _time
+    t0 = _time.time()
+    try:
+        n = await run_in_threadpool(analysis3d.premesh, data)
+    except Exception as e:
+        return JSONResponse({"ok": False, "reason": str(e)[:300]})
+    return JSONResponse({"ok": True, "tets": n,
+                         "seconds": round(_time.time() - t0, 2)})
 
 
 @app.post("/api/tessellate")

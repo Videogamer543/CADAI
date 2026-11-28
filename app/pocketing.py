@@ -73,6 +73,31 @@ def _disk(r):
     return (x * x + y * y) <= r * r
 
 
+# ADDED 2026-11-28 -- disk dilation/erosion by distance transform.
+#
+# ndi.binary_dilation(m, _disk(r)) costs (pixels x disk area), and the boss
+# collars here use disks up to ~40 px across: on a 28-hole plate these calls
+# were 7 of a 14 s pocket plan. A pixel is within a Euclidean disk of radius r
+# of the mask exactly when its distance to the mask is <= r, which one
+# Euclidean distance transform answers for every pixel at once, whatever r is.
+# _disk is that same Euclidean disk (x^2 + y^2 <= r^2), so the result is
+# identical -- checked pixel for pixel on two plates before replacing the
+# calls. Erosion pads with False first, because binary_erosion treats the
+# outside of the image as empty and the distance transform does not.
+
+def _dilate(mask, r):
+    r = int(max(1, r))
+    if not mask.any():
+        return np.zeros_like(mask, bool)
+    return ndi.distance_transform_edt(~mask) <= r
+
+
+def _erode(mask, r):
+    r = int(max(1, r))
+    m = np.pad(mask, r + 1, constant_values=False)
+    return (ndi.distance_transform_edt(m) > r)[r + 1:-(r + 1), r + 1:-(r + 1)]
+
+
 def _rim_stress(hole_mask, field, pad):
     """Peak stress in the ring of material just outside every bore, at once.
 
@@ -156,7 +181,7 @@ def _hole_bosses(hole_mask, body, rib_px, field=None):
                                     0.8 * rib_px, 2.5 * rib_px))))
         buckets.setdefault(w, []).append(i)
     for w, ids in buckets.items():
-        out |= ndi.binary_dilation(np.isin(lab, ids), _disk(w))
+        out |= _dilate(np.isin(lab, ids), w)
     return out & body
 
 
@@ -957,7 +982,7 @@ def generate(field, part_mask, hole_mask, px_per_mm=1.0,
     #     a plate with a bolt circle, a larger area than the perimeter wall it
     #     was meant to be. On t_bar that one substitution read the rim as 60% of
     #     the plate instead of 33%.
-    rim = body & ~ndi.binary_erosion(part_mask | hole_mask, _disk(rib_px))
+    rim = body & ~_erode(part_mask | hole_mask, rib_px)
     # (b) A thin collar at each hole, sized off that hole (see _hole_bosses).
     #     Beyond the collar, the material around a hole IS pocketable.
     boss = _hole_bosses(hole_mask, body, rib_px, field)
@@ -968,7 +993,7 @@ def generate(field, part_mask, hole_mask, px_per_mm=1.0,
     keep = solid | boss
     # Rib wall: pockets stand off the solid island by one rib width, the same
     # way they stand off the rim, so nothing meets at a knife edge.
-    domain = body & ~rim & ~boss & ~ndi.binary_dilation(solid, _disk(rib_px))
+    domain = body & ~rim & ~boss & ~_dilate(solid, rib_px)
 
     part_pattern, desc, bores = classify_part(part_mask, hole_mask, px_per_mm, _c)
 
@@ -996,8 +1021,8 @@ def generate(field, part_mask, hole_mask, px_per_mm=1.0,
     # removing it would open the pockets straight through the outside edge.
     if part_pattern == "truss":
         _thin = max(2, int(round(rib_px * TRUSS_RIM_F)))
-        rim = body & ~ndi.binary_erosion(part_mask | hole_mask, _disk(_thin))
-        domain = body & ~rim & ~boss & ~ndi.binary_dilation(solid, _disk(rib_px))
+        rim = body & ~_erode(part_mask | hole_mask, _thin)
+        domain = body & ~rim & ~boss & ~_dilate(solid, rib_px)
 
     # The part's own size. Used to floor the bay size and to cap the stress
     # seeds below. Taken from the oriented frame rather than the bitmap, so a
@@ -1457,7 +1482,7 @@ def _hole_records(hole_mask, field, rib_px):
         # a hole concentration actually shows up. Neighbouring bores are cut out
         # of the ring -- on a tight bolt circle the next hole falls inside it,
         # and the field there is a value sampled from empty space.
-        ring = ndi.binary_dilation(reg, _disk(pad)) & (sub_lab == 0)
+        ring = _dilate(reg, pad) & (sub_lab == 0)
         sub = field[s0, s1]
         rim = float(sub[ring].max()) if ring.any() and sub.size else 0.0
         out.append({"x": cx, "y": cy, "r": r,
