@@ -1,0 +1,14 @@
+[server]
+headless = true
+# Same limit as the old site (app/limits.py STRESSVIZ_MAX_UPLOAD_MB, default 12).
+maxUploadSize = 12
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+primaryColor = "#dc2626"
+base = "light"

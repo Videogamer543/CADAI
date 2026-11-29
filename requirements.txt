@@ -11,10 +11,12 @@ Pillow>=10.0
 requests>=2.31
 python-dotenv>=1.0
 gmsh>=4.11
-# ADDED 2026-11-28: algebraic multigrid for the 3D solve (app/fem3d.py
-# _amg_solve). Small pure-Python/C++ wheel, no MKL. Without it the 3D path
-# falls back to SuperLU and its smaller element budget -- slower, never wrong.
-pyamg>=5.0
+
+# The front end (streamlit_app.py). FastAPI/uvicorn above stay so the old
+# static/index.html site can still be run locally with uvicorn if wanted.
+streamlit>=1.50
+plotly>=5.20
+matplotlib>=3.8
 
 # Knowledge-base ingestion (tools/kb_ingest.py). beautifulsoup4 gives clean
 # article text out of a web page; without it the tool falls back to a regex

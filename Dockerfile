@@ -30,6 +30,8 @@ USER sv
 RUN pip install --no-cache-dir --user -r requirements.txt
 
 COPY --chown=sv:sv app ./app
+COPY --chown=sv:sv streamlit_app.py ./
+COPY --chown=sv:sv .streamlit ./.streamlit
 COPY --chown=sv:sv static ./static
 # The knowledge base and the pocketing calibration. Without data/ the deployed
 # assistant starts with an empty library and cites nothing, which reads as a
@@ -45,10 +47,9 @@ COPY --chown=sv:sv tools ./tools
 # images have to outlive a rebuild.
 EXPOSE 8000
 
-# Cloud Run does not let the container choose its port -- it sets $PORT (8080)
-# and expects to be listened to there. Spaces and a local run set nothing, hence
-# the 8000 default, so one image serves all three. The shell form is what makes
-# ${PORT:-8000} expand at all; `exec` is what keeps uvicorn as PID 1 so a stop
-# signal reaches it instead of the shell, which is the difference between a
-# clean shutdown and a ten-second wait for the kill.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Cloud Run sets $PORT (8080); a local run sets nothing, hence 8000. Shell
+# form so ${PORT:-8000} expands; `exec` keeps Streamlit as PID 1 so a stop
+# signal reaches it. Streamlit talks to the browser over a websocket, which
+# Cloud Run supports -- deploy with --session-affinity (DEPLOY_STREAMLIT.md)
+# so a visitor's reruns keep landing on the instance holding their session.
+CMD ["sh", "-c", "exec streamlit run streamlit_app.py --server.port ${PORT:-8000} --server.address 0.0.0.0 --server.headless true"]

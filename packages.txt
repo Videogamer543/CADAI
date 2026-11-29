@@ -1,0 +1,7 @@
+libgl1
+libglib2.0-0
+libglu1-mesa
+libxrender1
+libxcursor1
+libxft2
+libxinerama1
