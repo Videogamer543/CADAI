@@ -761,10 +761,19 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
                 used.append(sel)
                 if not (q.get("fx") or q.get("fy") or q.get("fz")):
                     continue
+            din = q.get("dir_in")
             if q.get("fx") or q.get("fy") or q.get("fz"):
                 vec = np.array([float(q.get("fx") or 0.0),
                                 float(q.get("fy") or 0.0),
                                 float(q.get("fz") or 0.0)])
+            elif din is not None and np.linalg.norm(np.asarray(din, float)) > 1e-9:
+                # ADDED 2026-11-29: a direction chosen on the part (the
+                # Streamlit 3D viewer's "into the face" or a model axis).
+                # Same share of the total as a bare pick; only where it points
+                # changes. Without this, "into the face" was drawn into the
+                # face but solved along the load-case axis.
+                dv = np.asarray(din, float)
+                vec = share * dv / np.linalg.norm(dv)
             else:
                 vec = -share * np.asarray(load_ax, float)
             trac = vec / A                                # N/m^2, per axis
@@ -1010,6 +1019,11 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
         "tris": remap[surf].astype(int).tolist(),
         "vnorm": np.round(vm_norm[sv], 4).tolist(),
         "vpct": np.round(vm_pct[sv], 4).tolist(),
+        # ADDED 2026-11-29 for the von Mises panel: the stress itself (Pa) at
+        # each surface vertex, and whether that vertex sits in a clamp/load
+        # collar (excluded from the reported peak, as above).
+        "vvm": np.round(vm_node[sv], 0).tolist(),
+        "vexcl": (~keep[sv]).astype(int).tolist(),
         "callouts": callouts,
         "bands": {name: cut for cut, name in BANDS},
         "bbox": {"min": mn.tolist(), "max": mx.tolist(),

@@ -66,6 +66,19 @@ from app.geometry import extract_polygons  # noqa: E402
 st.set_page_config(page_title="CADAI — free stress analysis", page_icon="🛠️",
                    layout="wide", initial_sidebar_state="collapsed")
 
+# The 3D viewer: the old site's JavaScript renderer and picker, ported into a
+# Streamlit custom component (components/viewer3d.js). Orbiting happens in the
+# browser; Python only hears about it when the list of picks changes.
+def _read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+        return fh.read()
+
+
+VIEWER3D = st.components.v2.component(
+    "cadai_viewer3d", css=_read("components/viewer3d.css"),
+    js=_read("components/viewer3d.js"))
+VIEWER_H = 620
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -160,30 +173,74 @@ def _tessellate(data: bytes):
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
-def _surface_samples(data: bytes, n: int = 6000):
-    """Points spread evenly over the STEP surface, each with its normal.
-
-    These are what you box-select in the projection view; the selection is
-    sent to the solver as a 'patch' pick (points + normals), which the 3D
-    solver already understands -- it is how the old 3D viewer sent a face.
-    """
+def _tess_payload(data: bytes):
     t = _tessellate(data)
-    v = np.asarray(t["verts"], float)
+    v = np.round(np.asarray(t["verts"], float), 3)
     f = np.asarray(t["tris"], int)
-    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    cr = np.cross(b - a, c - a)
-    area = 0.5 * np.linalg.norm(cr, axis=1)
-    keep = area > 1e-12
-    a, b, c, cr, area = a[keep], b[keep], c[keep], cr[keep], area[keep]
-    nrm = cr / (2.0 * area[:, None])
-    rng = np.random.default_rng(0)
-    idx = rng.choice(len(area), size=n, p=area / area.sum())
-    r1, r2 = rng.random(n), rng.random(n)
-    s = np.sqrt(r1)
-    pts = ((1 - s)[:, None] * a[idx] + (s * (1 - r2))[:, None] * b[idx]
-           + (s * r2)[:, None] * c[idx])
-    spacing = float(np.sqrt(area.sum() / n))
-    return pts, nrm[idx], spacing
+    return {"v": v.ravel().tolist(), "t": f.ravel().tolist()}
+
+
+def _surface_stats(v, f, vm, excl, allow):
+    """Area-weighted von Mises statistics over the solved surface (MPa).
+
+    Each vertex stands for a third of the area of every triangle it touches.
+    Vertices in the clamp/load collars are left out, the same way the solver
+    leaves them out of the reported peak.
+    """
+    a = 0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]],
+                                      v[f[:, 2]] - v[f[:, 0]]), axis=1)
+    va = np.zeros(len(v))
+    for k in range(3):
+        np.add.at(va, f[:, k], a / 3.0)
+    keep = ~excl
+    if keep.sum() < 12:
+        keep = np.ones(len(v), bool)
+    x, w = vm[keep], va[keep]
+    W = w.sum() or 1.0
+    o = np.argsort(x)
+    cw = np.cumsum(w[o]) / W
+
+    def pct(q):
+        return float(x[o][min(np.searchsorted(cw, q / 100.0), len(o) - 1)])
+
+    top = float(x.max()) if x.size else 1.0
+    edges = np.linspace(0.0, top * 1.0001 or 1.0, 31)
+    hist, _ = np.histogram(x, bins=edges, weights=w / W)
+    return {"p50": pct(50), "p90": pct(90), "p95": pct(95), "p99": pct(99),
+            "mean": float((x * w).sum() / W),
+            "frac_over_allow": float(w[x > allow].sum() / W) if allow else 0.0,
+            "frac_over_half": float(w[x > 0.5 * allow].sum() / W) if allow else 0.0,
+            "frac_excluded": float(va[excl].sum() / (va.sum() or 1.0)),
+            "hist": {"edges": np.round(edges, 4).tolist(),
+                     "w": np.round(hist, 6).tolist()}}
+
+
+def _res_payload(res):
+    """The solved surface, in the shape components/viewer3d.js paints."""
+    kt = analysis3d.MODE_KT.get(res.get("mode"), 1.0) if hasattr(analysis3d, "MODE_KT") else 1.0
+    v = np.asarray(res["verts"], float)
+    f = np.asarray(res["tris"], int)
+    vvm = np.asarray(res.get("vvm") or [0.0] * len(v), float) * kt / 1e6
+    excl = np.asarray(res.get("vexcl") or [0] * len(v), int).astype(bool)
+    allow = (res.get("allowable_pa") or 0) / 1e6
+    callouts = []
+    for c in res.get("callouts") or []:
+        c = dict(c)
+        if c.get("vm") is not None:
+            c["vm"] = float(c["vm"]) * kt / 1e6
+        callouts.append(c)
+    return {
+        "rid": res.get("_rid"),
+        "v": np.round(v, 3).ravel().tolist(), "t": f.ravel().tolist(),
+        "vn": res["vnorm"], "vvm": np.round(vvm, 3).tolist(),
+        "vexcl": excl.astype(int).tolist(), "callouts": callouts,
+        "ramp": [x * kt / 1e6 for x in (res.get("ramp_vm") or [])],
+        "peak": (res.get("peak_vm") or 0) / 1e6, "allow": allow,
+        "sf": res.get("safety_factor"), "kt": kt, "gamma": res.get("disp_gamma", 1.0),
+        "stats": _surface_stats(v, f, vvm, excl, allow),
+        "info": {"n_elems": res.get("n_elems"), "element": res.get("element"),
+                 "material": res.get("material")},
+    }
 
 
 def _orient_faces(f):
@@ -343,7 +400,11 @@ and CADAI computes the stress across the whole part with the **finite element
 method**, then colours it so the weak spots are obvious.
 
 * **STEP files** are meshed as the real 3D solid (gmsh / OpenCASCADE) and solved
-  with ten-node quadratic tetrahedra.
+  with ten-node quadratic tetrahedra. The part appears as a 3D model you can
+  turn with the mouse; click it to place supports and loads on a point, a whole
+  face, or a region you outline. After solving, the stress is painted on the
+  same model — click any spot to read its von Mises stress, or open
+  **σ Von Mises** for the distribution, percentiles and hot spots.
 * **Images** of flat parts are traced, meshed with six-node quadratic triangles
   and solved in 2D plane stress, with an adaptive second pass that puts more
   elements where the stress changes fastest. Images can also get an automatic
@@ -477,9 +538,10 @@ with tab_fea:
         nonce = st.session_state.get("pick_nonce", 0)
 
         st.subheader("3 · Where is it held, and where is it pushed?")
-        st.caption("Optional. With nothing marked, the load case decides "
-                   "(e.g. cantilever = one end fixed, load at the other). "
-                   "Drag a box or lasso over part of the edge, then add it.")
+        if not is_step:
+            st.caption("Optional. With nothing marked, the load case decides "
+                       "(e.g. cantilever = one end fixed, load at the other). "
+                       "Drag a box or lasso over part of the edge, then add it.")
 
         import plotly.graph_objects as go
 
@@ -526,119 +588,65 @@ with tab_fea:
             except Exception:
                 pass
         else:
-            # ---------- 3D: faces of the bounding box, or select on a view ----------
+            # ---------- 3D: the old site's viewer, as a JS component ----------
             try:
                 with st.spinner("Reading the STEP solid…"):
                     tess = _tessellate(data)
+                    tess_pl = _tess_payload(data)
             except Exception as e:
                 st.error(f"Couldn't read that STEP file: {e}")
                 st.stop()
-            pts, nrm, spacing = _surface_samples(data)
-            V = np.asarray(tess["verts"], float)
-            F = np.asarray(tess["tris"], int)
-            bb_min = np.asarray(tess["bbox"]["min"], float)
-            bb_max = np.asarray(tess["bbox"]["max"], float)
-            spans = bb_max - bb_min
+            spans = np.asarray(tess["bbox"]["spans"], float)
             st.caption(f"Size {spans[0]:.1f} × {spans[1]:.1f} × {spans[2]:.1f} mm"
                        + (f" · measured thickness {tess['thickness_mm']:.2f} mm"
-                          if tess.get("thickness_mm") else ""))
+                          if tess.get("thickness_mm") else "")
+                       + " · picks are optional: with none, the load case decides.")
+            res_now = st.session_state.get("result")
+            show_res = bool(res_now and res_now.get("is_3d")
+                            and res_now.get("_fid") == file_id and res_now.get("verts"))
+            saved = st.session_state.get(pk + "_full") or []
+            out = VIEWER3D(
+                key=f"v3_{file_id}",
+                data={"fid": file_id, "tess": tess_pl, "saved": saved,
+                      "height": VIEWER_H,
+                      "res": _res_payload(res_now) if show_res else None},
+                default={"picks": {"full": saved, "post": picks}},
+                height=VIEWER_H + 2,
+                on_picks_change=lambda: None)
+            state = getattr(out, "picks", None) or {}
+            if isinstance(state, dict) and "post" in state:
+                st.session_state[pk] = picks = list(state.get("post") or [])
+                st.session_state[pk + "_full"] = list(state.get("full") or [])
 
-            views = {
-                "Top (looking down −Z)": (0, 1, np.array([0, 0, 1.0])),
-                "Bottom (looking up +Z)": (0, 1, np.array([0, 0, -1.0])),
-                "Front (from −Y)": (0, 2, np.array([0, -1.0, 0])),
-                "Back (from +Y)": (0, 2, np.array([0, 1.0, 0])),
-                "Right (from +X)": (1, 2, np.array([1.0, 0, 0])),
-                "Left (from −X)": (1, 2, np.array([-1.0, 0, 0])),
-            }
-            vcol, mcol = st.columns([0.5, 0.5])
-            view = vcol.selectbox("Select faces on this view", list(views))
-            ax_u, ax_v, toward = views[view]
-            facing = (nrm @ toward) > 0.35
-            vis = np.where(facing)[0]
-            depth = pts[vis] @ toward
-
-            names = "XYZ"
-            fig = go.Figure(go.Scatter(
-                x=pts[vis, ax_u], y=pts[vis, ax_v], mode="markers",
-                marker=dict(size=3, opacity=0.8, color=depth, colorscale="Greys",
-                            reversescale=True, showscale=False),
-                customdata=vis,
-                hovertemplate=f"{names[ax_u]} %{{x:.1f}}, {names[ax_v]} %{{y:.1f}} mm<extra></extra>",
-                showlegend=False))
-            for p in picks:
-                P = np.asarray([q[:3] for q in p.get("pts", [])]) if p.get("pts") \
-                    else np.asarray([[p["x"], p["y"], p.get("z", 0)]])
-                fig.add_trace(go.Scatter(x=P[:, ax_u], y=P[:, ax_v], mode="markers",
-                                         marker=dict(size=5, color=ROLE_COLOR[p["role"]]),
-                                         hoverinfo="skip", showlegend=False))
-            fig.update_yaxes(scaleanchor="x", title=f"{names[ax_v]} (mm)")
-            fig.update_xaxes(title=f"{names[ax_u]} (mm)")
-            fig.update_layout(height=380, margin=dict(l=0, r=0, t=10, b=0),
-                              dragmode="select", plot_bgcolor="white")
-            ev = st.plotly_chart(fig, width="stretch", on_select="rerun",
-                                 selection_mode=("box", "lasso"),
-                                 key=f"sel3d_{file_id}_{view}_{nonce}")
-            try:
-                for q in ev.selection.points:
-                    if q.get("curve_number") == 0:
-                        selected.append(int(q["customdata"] if not isinstance(
-                            q["customdata"], list) else q["customdata"][0]))
-            except Exception:
-                pass
-
-            with mcol:
-                faces = {
-                    "−X end": (0, -1), "+X end": (0, 1), "−Y side": (1, -1),
-                    "+Y side": (1, 1), "−Z face": (2, -1), "+Z face": (2, 1)}
-                face = st.selectbox("…or a whole outer face", ["—"] + list(faces))
-
-        # ---------- add / clear picks ----------
-        b1, b2, b3 = st.columns([1, 1, 1])
-        n_sel = len(selected)
-        can_add = n_sel > 0 or (is_step and face != "—")
-        add_fixed = b1.button("➕ Fixed support", disabled=not can_add,
-                              width="stretch")
-        add_load = b2.button("➕ Load", disabled=not can_add,
-                             width="stretch")
-        if b3.button("Clear marks", disabled=not picks, width="stretch"):
-            st.session_state[pk] = []
-            st.session_state.pick_nonce = nonce + 1
-            st.rerun()
+        # ---------- add / clear picks (images; STEP picks live in the viewer) ----------
+        if is_step:
+            add_fixed = add_load = False
+            n_sel = 0
+        else:
+            b1, b2, b3 = st.columns([1, 1, 1])
+            n_sel = len(selected)
+            can_add = n_sel > 0
+            add_fixed = b1.button("➕ Fixed support", disabled=not can_add,
+                                  width="stretch")
+            add_load = b2.button("➕ Load", disabled=not can_add,
+                                 width="stretch")
+            if b3.button("Clear marks", disabled=not picks, width="stretch"):
+                st.session_state[pk] = []
+                st.session_state.pick_nonce = nonce + 1
+                st.rerun()
         if add_fixed or add_load:
             role = "fixed" if add_fixed else "load"
-            if not is_step:
-                P = np.asarray(selected, float)
-                cx, cy = P.mean(axis=0)
-                r = float(np.max(np.linalg.norm(P - [cx, cy], axis=1))) + step
-                new = {"role": role, "x": float(cx), "y": float(cy), "r": r}
-            elif n_sel > 0:
-                idx = np.asarray(selected)
-                if len(idx) > 400:   # the solver's per-pick sample limit
-                    idx = idx[np.linspace(0, len(idx) - 1, 400).astype(int)]
-                c = pts[idx].mean(axis=0)
-                new = {"role": role, "shape": "patch",
-                       "x": float(c[0]), "y": float(c[1]), "z": float(c[2]),
-                       "r": 2.0 * spacing,
-                       "pts": np.round(np.hstack([pts[idx], nrm[idx]]), 4).tolist()}
-            else:
-                ax, sgn = faces[face]
-                c = (bb_min + bb_max) / 2.0
-                c[ax] = bb_max[ax] if sgn > 0 else bb_min[ax]
-                n = np.zeros(3)
-                n[ax] = sgn
-                new = {"role": role, "shape": "plane",
-                       "x": float(c[0]), "y": float(c[1]), "z": float(c[2]),
-                       "r": float(np.linalg.norm(spans)), "tol": 0.5,
-                       "nx": float(n[0]), "ny": float(n[1]), "nz": float(n[2]),
-                       "label": face}
+            P = np.asarray(selected, float)
+            cx, cy = P.mean(axis=0)
+            r = float(np.max(np.linalg.norm(P - [cx, cy], axis=1))) + step
+            new = {"role": role, "x": float(cx), "y": float(cy), "r": r}
             if role == "load":
                 new.update(fx=0.0, fy=0.0, fz=0.0, torque=0.0, pressure=0.0)
             st.session_state[pk] = picks + [new]
             st.session_state.pick_nonce = nonce + 1
             st.rerun()
 
-        if picks:
+        if picks and not is_step:
             st.markdown(" ".join(
                 f'<span class="pill pill-{p["role"]}">{ROLE_NAME[p["role"]]}'
                 f'{" · " + p["label"] if p.get("label") else ""}</span>'
@@ -715,6 +723,8 @@ with tab_fea:
                 res["elapsed_s"] = time.monotonic() - t0
                 res["load_context"] = ctx
                 res["_name"] = name
+                res["_fid"] = file_id
+                res["_rid"] = f"{file_id}-{time.time():.3f}"
                 st.session_state.result = res
             except Exception as e:
                 st.session_state.result = None
@@ -723,6 +733,10 @@ with tab_fea:
                 if slots:
                     limits.free_slot()
                     limits.record_solve_seconds(time.monotonic() - t0)
+            # The viewer above was drawn before the solve; draw it again so it
+            # shows the stress map.
+            if is_step and st.session_state.get("result"):
+                st.rerun()
 
         # ---------- results ----------
         res = st.session_state.get("result")
@@ -748,7 +762,23 @@ with tab_fea:
                                 unsafe_allow_html=True)
 
             ramp = res.get("ramp_vm") or []
-            if res.get("is_3d"):
+            if res.get("is_3d") and is_step:
+                st.caption("The stress map is painted on the model above — drag "
+                           "to rotate, click the part to read the stress at a "
+                           "spot, and open **σ Von Mises** for the distribution, "
+                           "percentiles and hot spots.")
+                try:
+                    pl = _res_payload(res)
+                    vv = np.asarray(res["verts"], float)
+                    rows = ["x_mm,y_mm,z_mm,von_mises_MPa,near_support_or_load"]
+                    rows += [f"{a:.3f},{b:.3f},{c:.3f},{m:.3f},{e}" for (a, b, c), m, e
+                             in zip(vv, pl["vvm"], pl["vexcl"])]
+                    st.download_button("⬇ Surface von Mises (CSV)", "\n".join(rows),
+                                       file_name="cadai_von_mises.csv",
+                                       mime="text/csv")
+                except Exception:
+                    pass
+            elif res.get("is_3d"):
                 v = np.asarray(res["verts"], float)
                 f = np.asarray(res["tris"], int)
                 try:

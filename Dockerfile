@@ -31,6 +31,8 @@ RUN pip install --no-cache-dir --user -r requirements.txt
 
 COPY --chown=sv:sv app ./app
 COPY --chown=sv:sv streamlit_app.py ./
+# The 3D viewer (JavaScript component) that streamlit_app.py loads.
+COPY --chown=sv:sv components ./components
 COPY --chown=sv:sv .streamlit ./.streamlit
 COPY --chown=sv:sv static ./static
 # The knowledge base and the pocketing calibration. Without data/ the deployed
