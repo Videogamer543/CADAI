@@ -10,5 +10,11 @@ gatherUsageStats = false
 toolbarMode = "minimal"
 
 [theme]
+# CHANGED 2026-11-29: dark mode for the whole app. The colours match the 3D
+# viewer (components/viewer3d.css) so the model sits in the page without a
+# visible box around it.
 primaryColor = "#dc2626"
-base = "light"
+base = "dark"
+backgroundColor = "#0b0f17"
+secondaryBackgroundColor = "#111827"
+textColor = "#e5e7eb"

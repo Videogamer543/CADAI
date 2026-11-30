@@ -64,7 +64,7 @@ from app import analysis, analysis3d, limits, loadctx, materials  # noqa: E402
 from app import textbook  # noqa: E402  ADDED 2026-11-29
 from app.geometry import extract_polygons  # noqa: E402
 
-st.set_page_config(page_title="CADAI — free stress analysis", page_icon="🛠️",
+st.set_page_config(page_title="CADAI — free stress analysis", page_icon=None,
                    layout="wide", initial_sidebar_state="collapsed")
 
 # The 3D viewer: the old site's JavaScript renderer and picker, ported into a
@@ -121,16 +121,17 @@ for _c in textbook.CASES:
 st.markdown("""
 <style>
   .block-container {padding-top: 1.6rem; max-width: 1400px;}
-  .cadai-hero h1 {font-size: 2.1rem; margin-bottom: 0;}
-  .cadai-hero p {color: #6b7280; margin-top: .2rem; font-size: 1.02rem;}
+  /* CHANGED 2026-11-29: title a little bigger; colours for dark mode */
+  .cadai-hero h1 {font-size: 2.6rem; margin-bottom: 0; letter-spacing: .01em;}
+  .cadai-hero p {color: #9ca3af; margin-top: .2rem; font-size: 1.02rem;}
   div[data-testid="stMetricValue"] {font-size: 1.55rem;}
   .pill {display:inline-block; padding:2px 10px; border-radius:999px;
          font-size:.82rem; font-weight:600; margin-right:6px;}
-  .pill-fixed {background:#dbeafe; color:#1e40af;}
-  .pill-load {background:#fee2e2; color:#991b1b;}
-  .verdict-ok {color:#15803d; font-weight:700;}
-  .verdict-warn {color:#b45309; font-weight:700;}
-  .verdict-bad {color:#b91c1c; font-weight:700;}
+  .pill-fixed {background:rgba(37,99,235,.20); color:#93c5fd;}
+  .pill-load {background:rgba(220,38,38,.20); color:#fca5a5;}
+  .verdict-ok {color:#4ade80; font-weight:700;}
+  .verdict-warn {color:#fbbf24; font-weight:700;}
+  .verdict-bad {color:#f87171; font-weight:700;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -324,15 +325,15 @@ def _matplotlib_cmap():
 # Header
 # ---------------------------------------------------------------------------
 st.markdown(
-    '<div class="cadai-hero"><h1>🛠️ CADAI</h1>'
+    '<div class="cadai-hero"><h1>CADAI</h1>'
     "<p>Free finite-element stress analysis in your browser. Upload a STEP "
     "file or a picture of a flat part, mark where it's held and where it's "
     "pushed, and see where it's weakest.</p></div>",
     unsafe_allow_html=True)
 
 tab_fea, tab_book, tab_chat, tab_about = st.tabs(
-    ["📐 Stress analysis", "📚 Textbook answers", "💬 CADAIGPT assistant",
-     "ℹ️ How it works"])
+    ["Stress analysis", "Textbook answers", "CADAIGPT assistant",
+     "How it works"])
 
 
 # ===========================================================================
@@ -455,7 +456,7 @@ with tab_book:
             else:
                 st.info("No CADAI result saved for this case yet — press "
                         "Re-run.")
-            if st.button("↻ Re-run this case", key=f"tb_run_{case['key']}"):
+            if st.button("Re-run this case", key=f"tb_run_{case['key']}"):
                 slots = limits.SOLVE_CONCURRENT > 0
                 if slots and not limits.take_slot():
                     st.error("CADAI is already running its maximum number of "
@@ -503,7 +504,7 @@ LLM, and it answers from cited sources.
 
 ### Accuracy
 The four textbook parts — Kirsch plate with a hole, Mc/I beam bending,
-Winkler-Bach curved beam, Lamé thick pipe — are on the **📚 Textbook answers**
+Winkler-Bach curved beam, Lamé thick pipe — are on the **Textbook answers**
 tab with the hand calculation next to CADAI's answer for the same STEP part,
 solved as a 3D solid. Every reading is within about 2%. They can also be
 loaded from the sample list. The 2D solver with a converged mesh matches the
@@ -660,11 +661,11 @@ with tab_fea:
             for r in rings:
                 rr = np.vstack([r, r[:1]])
                 fig.add_trace(go.Scatter(x=rr[:, 0], y=rr[:, 1], mode="lines",
-                                         line=dict(color="#111827", width=2),
+                                         line=dict(color="#e5e7eb", width=2),
                                          hoverinfo="skip", showlegend=False))
             fig.add_trace(go.Scatter(
                 x=bpts[:, 0], y=bpts[:, 1], mode="markers",
-                marker=dict(size=6, color="#9ca3af"),
+                marker=dict(size=6, color="#6b7280"),
                 hovertemplate="x %{x:.0f}px, y %{y:.0f}px<extra></extra>",
                 showlegend=False))
             for p in picks:
@@ -677,7 +678,8 @@ with tab_fea:
             fig.update_xaxes(visible=False)
             fig.update_layout(height=int(min(560, max(260, 820 * H / max(W, 1) + 40))),
                               margin=dict(l=0, r=0, t=10, b=0),
-                              dragmode="select", plot_bgcolor="white")
+                              dragmode="select", plot_bgcolor="#0b0f17",
+                              paper_bgcolor="rgba(0,0,0,0)")
             ev = st.plotly_chart(fig, width="stretch", on_select="rerun",
                                  selection_mode=("box", "lasso"),
                                  key=f"sel2d_{file_id}_{nonce}")
@@ -726,9 +728,9 @@ with tab_fea:
             b1, b2, b3 = st.columns([1, 1, 1])
             n_sel = len(selected)
             can_add = n_sel > 0
-            add_fixed = b1.button("➕ Fixed support", disabled=not can_add,
+            add_fixed = b1.button("Add fixed support", disabled=not can_add,
                                   width="stretch")
-            add_load = b2.button("➕ Load", disabled=not can_add,
+            add_load = b2.button("Add load", disabled=not can_add,
                                  width="stretch")
             if b3.button("Clear marks", disabled=not picks, width="stretch"):
                 st.session_state[pk] = []
@@ -759,7 +761,7 @@ with tab_fea:
 
         # ---------- run ----------
         st.subheader("4 · Analyze")
-        go_btn = st.button("▶ Analyze", type="primary", width="stretch")
+        go_btn = st.button("Analyze", type="primary", width="stretch")
 
         if go_btn:
             # A plain-English description overrides the boxes for anything it states.
@@ -851,13 +853,13 @@ with tab_fea:
             m4.metric("Max deflection", f"{res.get('max_disp_m', 0) * 1000:.3f} mm")
             if sf is not None:
                 if sf >= 2:
-                    st.markdown('<span class="verdict-ok">✔ Comfortable margin.</span>',
+                    st.markdown('<span class="verdict-ok">Comfortable margin.</span>',
                                 unsafe_allow_html=True)
                 elif sf >= 1:
-                    st.markdown('<span class="verdict-warn">⚠ Holds, but the margin '
+                    st.markdown('<span class="verdict-warn">Holds, but the margin '
                                 'is thin (below 2).</span>', unsafe_allow_html=True)
                 else:
-                    st.markdown('<span class="verdict-bad">✖ Predicted to yield — '
+                    st.markdown('<span class="verdict-bad">Predicted to yield — '
                                 'peak stress is above the allowable.</span>',
                                 unsafe_allow_html=True)
 
@@ -879,7 +881,7 @@ with tab_fea:
                     st.caption("Matches the textbook only with the supports "
                                "and loads it came with and the "
                                f"{tb_res['load_N']:g} N total. The hand "
-                               "calculation is on the 📚 Textbook answers tab.")
+                               "calculation is on the Textbook answers tab.")
                 except Exception:
                     pass
 
@@ -895,7 +897,7 @@ with tab_fea:
                     rows = ["x_mm,y_mm,z_mm,von_mises_MPa,near_support_or_load"]
                     rows += [f"{a:.3f},{b:.3f},{c:.3f},{m:.3f},{e}" for (a, b, c), m, e
                              in zip(vv, pl["vvm"], pl["vexcl"])]
-                    st.download_button("⬇ Surface von Mises (CSV)", "\n".join(rows),
+                    st.download_button("Download surface von Mises (CSV)", "\n".join(rows),
                                        file_name="cadai_von_mises.csv",
                                        mime="text/csv")
                 except Exception:
@@ -922,7 +924,7 @@ with tab_fea:
                 for co in (res.get("callouts") or [])[:3]:
                     fig3.add_trace(go.Scatter3d(
                         x=[co["x"]], y=[co["y"]], z=[co["z"]], mode="markers+text",
-                        marker=dict(size=5, color="black"),
+                        marker=dict(size=5, color="white"),
                         text=[f"{co.get('vm', 0) / 1e6:.0f} MPa" if co.get("vm") else "peak"],
                         textposition="top center", showlegend=False))
                 fig3.update_layout(height=560, margin=dict(l=0, r=0, t=0, b=0),
@@ -942,6 +944,9 @@ with tab_fea:
                 vn = np.asarray(res["von_mises_norm"], float)
                 W, H = res["image_size"]
                 figm, ax = plt.subplots(figsize=(10, 10 * H / max(W, 1) + 0.6), dpi=130)
+                # CHANGED 2026-11-29: dark figure to match the app
+                figm.patch.set_facecolor("#0b0f17")
+                ax.set_facecolor("#0b0f17")
                 tri = mtri.Triangulation(nodes[:, 0], nodes[:, 1], tris)
                 pc = ax.tripcolor(tri, vn, cmap=_matplotlib_cmap(), vmin=0, vmax=1,
                                   shading="gouraud")
@@ -949,7 +954,7 @@ with tab_fea:
                     rr = np.asarray(ring, float)
                     if len(rr) > 2:
                         rr = np.vstack([rr, rr[:1]])
-                        ax.plot(rr[:, 0], rr[:, 1], color="black", lw=1.0, ls="--")
+                        ax.plot(rr[:, 0], rr[:, 1], color="white", lw=1.0, ls="--")
                 bc = res.get("bc") if isinstance(res.get("bc"), dict) else {}
                 for key, col in (("support_pts", ROLE_COLOR["fixed"]),
                                  ("load_pts", ROLE_COLOR["load"])):
@@ -957,7 +962,7 @@ with tab_fea:
                     if P.ndim == 2 and P.shape[1] >= 2:
                         ax.scatter(P[:, 0], P[:, 1], s=6, color=col, zorder=3)
                 for co in (res.get("callouts") or [])[:3]:
-                    ax.plot(co["x"], co["y"], "o", ms=9, mfc="none", mec="black", mew=2)
+                    ax.plot(co["x"], co["y"], "o", ms=9, mfc="none", mec="white", mew=2)
                 ax.set_aspect("equal")
                 ax.invert_yaxis()
                 ax.axis("off")
@@ -966,7 +971,9 @@ with tab_fea:
                 if len(ramp) == 5:
                     cb.set_ticks([0, .25, .5, .75, 1])
                     cb.set_ticklabels([f"{x / 1e6:.0f}" for x in ramp[:-1]] + [f"{ramp[-1] / 1e6:.0f}+"])
-                cb.set_label("von Mises stress (MPa)")
+                cb.set_label("von Mises stress (MPa)", color="#e5e7eb")
+                cb.ax.tick_params(colors="#e5e7eb")
+                cb.outline.set_edgecolor("#374151")
                 st.pyplot(figm, width="stretch")
                 plt.close(figm)
                 st.caption("Blue dots: supports used · red dots: loads used · "
@@ -1022,14 +1029,14 @@ with tab_fea:
                 "_name", "material", "mode", "load_case", "peak_vm", "allowable_pa",
                 "safety_factor", "max_disp_m", "thickness_mm", "n_elems", "n_dofs",
                 "element", "drivers", "callouts", "pocketing", "elapsed_s")}
-            d1.download_button("⬇ Summary (JSON)", json.dumps(summary, indent=2, default=str),
+            d1.download_button("Download summary (JSON)", json.dumps(summary, indent=2, default=str),
                                file_name="cadai_result.json", mime="application/json",
                                width="stretch")
             if files.get("png"):
-                d2.download_button("⬇ Stress map (PNG)", files["png"],
+                d2.download_button("Download stress map (PNG)", files["png"],
                                    file_name="cadai_stress.png", mime="image/png",
                                    width="stretch")
             if files.get("pocket_png"):
-                d3.download_button("⬇ Pocket plan (PNG)", files["pocket_png"],
+                d3.download_button("Download pocket plan (PNG)", files["pocket_png"],
                                    file_name="cadai_pockets.png", mime="image/png",
                                    width="stretch")
