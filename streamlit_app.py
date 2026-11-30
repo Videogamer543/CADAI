@@ -61,6 +61,7 @@ def _load_environment():
 _load_environment()
 
 from app import analysis, analysis3d, limits, loadctx, materials  # noqa: E402
+from app import textbook  # noqa: E402  ADDED 2026-11-29
 from app.geometry import extract_polygons  # noqa: E402
 
 st.set_page_config(page_title="CADAI — free stress analysis", page_icon="🛠️",
@@ -107,6 +108,12 @@ SAMPLES = {
     "Plate with a hole (image)": "plate_with_hole.png",
     "Plate with a hole (STEP)": "plate_with_hole.step",
 }
+# ADDED 2026-11-29: the four textbook parts (app/textbook.py). Choosing one
+# loads the part with its supports and loads already placed and the total
+# load set, so Analyze is the only click left; the result is then compared
+# with the textbook answer under the stress map.
+for _c in textbook.CASES:
+    SAMPLES[textbook.sample_label(_c)] = _c["file"]
 
 # ---------------------------------------------------------------------------
 # Styling
@@ -323,8 +330,9 @@ st.markdown(
     "pushed, and see where it's weakest.</p></div>",
     unsafe_allow_html=True)
 
-tab_fea, tab_chat, tab_about = st.tabs(
-    ["📐 Stress analysis", "💬 CADAIGPT assistant", "ℹ️ How it works"])
+tab_fea, tab_book, tab_chat, tab_about = st.tabs(
+    ["📐 Stress analysis", "📚 Textbook answers", "💬 CADAIGPT assistant",
+     "ℹ️ How it works"])
 
 
 # ===========================================================================
@@ -390,6 +398,83 @@ with tab_chat:
 
 
 # ===========================================================================
+# TEXTBOOK ANSWERS -- ADDED 2026-11-29
+# ===========================================================================
+# The four parts with closed-form answers, worked by hand, next to what CADAI
+# computes for the same part. The CADAI numbers come from
+# data/samples/textbook_results.json, written by tools/validate3d.py, so the
+# tab opens instantly; "Re-run" solves one case live through the same call the
+# Analyze button makes.
+with tab_book:
+    st.subheader("Textbook answers")
+    st.caption("Four parts whose stress engineers can work out by hand. Each "
+               "shows the formula, the hand calculation, and CADAI's answer "
+               "for the same STEP part. Load any of them yourself from "
+               "\"…or try a sample\" on the Stress analysis tab.")
+    saved_res = textbook.load_results()
+    live = st.session_state.setdefault("tb_live", {})
+    if saved_res:
+        st.markdown(
+            f"**All readings:** mean difference "
+            f"**{saved_res.get('mean_abs_error_pct', 0):.2f}%**, worst "
+            f"**{saved_res.get('worst_abs_error_pct', 0):.2f}%** "
+            f"(solved {saved_res.get('generated', '?')}).")
+    for case in textbook.CASES:
+        with st.container(border=True):
+            st.markdown(f"#### {case['title']}")
+            st.caption(case["who"])
+            st.write(case["blurb"])
+            cf, cw = st.columns([0.5, 0.5], gap="medium")
+            with cf:
+                st.markdown("**Formula**")
+                for f in case["formula"]:
+                    st.latex(f)
+                st.markdown("**Inputs:** " + " · ".join(
+                    f"{k} = {v}" for k, v in case["inputs"].items()))
+            with cw:
+                st.markdown("**Worked by hand**")
+                for w in case["working"]:
+                    st.markdown(f"- {w}")
+            summ = live.get(case["key"]) or \
+                (saved_res.get("cases") or {}).get(case["key"])
+            if summ:
+                st.dataframe(
+                    [{"Reading": r["name"],
+                      "Textbook (MPa)": round(r["textbook_mpa"], 2),
+                      "CADAI (MPa)": round(r["cadai_mpa"], 2),
+                      "Difference": f"{r['error_pct']:+.2f}%"}
+                     for r in summ["rows"]],
+                    hide_index=True, width="stretch")
+                st.caption(
+                    f"Read as: {case['where']}. "
+                    f"{summ.get('n_elems', 0):,} quadratic tets, "
+                    f"{summ.get('elapsed_s', 0)} s"
+                    + (" · solved just now" if case["key"] in live else "")
+                    + (f" · {summ['support_note']}"
+                       if summ.get("support_note") else ""))
+            else:
+                st.info("No CADAI result saved for this case yet — press "
+                        "Re-run.")
+            if st.button("↻ Re-run this case", key=f"tb_run_{case['key']}"):
+                slots = limits.SOLVE_CONCURRENT > 0
+                if slots and not limits.take_slot():
+                    st.error("CADAI is already running its maximum number of "
+                             "analyses. Try again in a few seconds.")
+                else:
+                    t0 = time.monotonic()
+                    try:
+                        with st.spinner(f"Solving {case['title'].lower()}…"):
+                            live[case["key"]], _ = textbook.solve(case)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Couldn't solve this case: {e}")
+                    finally:
+                        if slots:
+                            limits.free_slot()
+                            limits.record_solve_seconds(time.monotonic() - t0)
+
+
+# ===========================================================================
 # ABOUT
 # ===========================================================================
 with tab_about:
@@ -417,9 +502,13 @@ a trained model would be harder to trust. Only the CADAIGPT assistant uses an
 LLM, and it answers from cited sources.
 
 ### Accuracy
-The 2D solver with a converged mesh matches the textbook cases (Kirsch plate
-with a hole, Mc/I beam bending, Winkler-Bach curved beam, Lamé thick pipe) to
-within 1%. Run `python tools/validate.py` to reproduce.
+The four textbook parts — Kirsch plate with a hole, Mc/I beam bending,
+Winkler-Bach curved beam, Lamé thick pipe — are on the **📚 Textbook answers**
+tab with the hand calculation next to CADAI's answer for the same STEP part,
+solved as a 3D solid. Every reading is within about 2%. They can also be
+loaded from the sample list. The 2D solver with a converged mesh matches the
+same four cases to within 1%. Run `python tools/validate3d.py` and
+`python tools/validate.py` to reproduce.
 
 ### Limits
 Linear static analysis only — no contact, plasticity, large deflection,
@@ -465,10 +554,20 @@ with tab_fea:
 
         is_step = bool(name) and name.lower().endswith((".step", ".stp"))
         file_id = _hash(data) if data else None
+        tb_case = textbook.BY_FILE.get(name) if (name and up is None) else None
         if file_id and st.session_state.get("file_id") != file_id:
             st.session_state.file_id = file_id
             st.session_state.result = None
             st.session_state.pick_nonce = 0
+            if tb_case is not None:
+                # ADDED 2026-11-29: a textbook part arrives with its supports
+                # and loads placed (in the viewer's own format, so they show
+                # as markers and can be moved or deleted) and the total load
+                # it was worked out for.
+                st.session_state[f"picks_{file_id}"] = textbook.post_picks(tb_case)
+                st.session_state[f"picks_{file_id}_full"] = [
+                    {k: v for k, v in p.items()} for p in tb_case["picks"]]
+                st.session_state["total_load"] = float(tb_case["load_N"])
 
         st.subheader("2 · Material & load")
         cat = {m: g["label"] for g in materials.catalog() for m in g["items"]}
@@ -485,8 +584,9 @@ with tab_fea:
         c1, c2 = st.columns(2)
         load_case = c1.selectbox("Load case", list(LOAD_CASES),
                                  format_func=LOAD_CASES.get)
+        st.session_state.setdefault("total_load", 500.0)
         load = c2.number_input("Total load (N)", min_value=0.1, max_value=5e6,
-                               value=500.0, step=50.0)
+                               step=50.0, key="total_load")
         c3, c4 = st.columns(2)
         orientation = c3.selectbox(
             "Long direction", ["horizontal", "vertical"],
@@ -760,6 +860,28 @@ with tab_fea:
                     st.markdown('<span class="verdict-bad">✖ Predicted to yield — '
                                 'peak stress is above the allowable.</span>',
                                 unsafe_allow_html=True)
+
+            # ADDED 2026-11-29
+            if res.get("support_note"):
+                st.info(res["support_note"])
+            tb_res = textbook.BY_FILE.get(res.get("_name") or "")
+            if tb_res is not None and res.get("is_3d"):
+                try:
+                    got = tb_res["read"](res)
+                    st.markdown(f"**Textbook check — {tb_res['title']}** "
+                                f"({tb_res['who']})")
+                    st.dataframe(
+                        [{"Reading": n, "Textbook (MPa)": round(ref, 2),
+                          "CADAI (MPa)": round(v, 2),
+                          "Difference": f"{100 * (v / ref - 1):+.2f}%"}
+                         for (n, ref), v in zip(tb_res["readings"], got)],
+                        hide_index=True, width="stretch")
+                    st.caption("Matches the textbook only with the supports "
+                               "and loads it came with and the "
+                               f"{tb_res['load_N']:g} N total. The hand "
+                               "calculation is on the 📚 Textbook answers tab.")
+                except Exception:
+                    pass
 
             ramp = res.get("ramp_vm") or []
             if res.get("is_3d") and is_step:

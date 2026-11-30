@@ -275,6 +275,58 @@ def _amg_solve(sysm, basis):
     return x
 
 
+def _balanced_pins(basis, p, f, tol=1e-3):
+    """Dofs of a 3-2-1 pin set if the load vector f is self-balanced, else
+    None. ADDED 2026-11-29 (see the call in solve_solid).
+
+    Balanced = the resultant force and the resultant moment are both tiny
+    next to the loads themselves (tol, relative). Then three far-apart corner
+    nodes A, B, C are pinned: A in x, y and z; B in the two global directions
+    most across AB; C in the global direction most normal to plane ABC. That
+    pattern stops all six rigid motions and nothing else -- it is checked, not
+    assumed: the six rigid-body modes restricted to the pinned dofs must have
+    full rank, and a degenerate choice is retried with other corners.
+    """
+    B = _rigid_modes(basis)
+    if B is None:
+        return None
+    mag = float(np.abs(f).sum())
+    if mag <= 0:
+        return None
+    X = np.asarray(basis.doflocs, float)               # (3, ndofs), metres
+    L = float(np.ptp(X, axis=1).max()) or 1.0
+    # B's columns are unit translations and rotations about the centroid, so
+    # B^T f is (Fx, Fy, Fz, Mz, Mx, My); scale the moments by the part size.
+    r = B.T @ f
+    if np.abs(r[:3]).max() > tol * mag or np.abs(r[3:]).max() > tol * mag * L:
+        return None
+    nd = basis.nodal_dofs
+    P = np.asarray(p, float)
+    c = P.mean(axis=0)
+    ctr, ax, _ = _pca_frame(P)
+    sa = (P - ctr) @ ax[0]
+    sb = (P - ctr) @ ax[1]
+    cand = [(int(np.argmax(sa)), int(np.argmin(sa)), int(np.argmax(sb))),
+            (int(np.argmax(sa)), int(np.argmin(sa)), int(np.argmin(sb))),
+            (int(np.argmax(sb)), int(np.argmin(sb)), int(np.argmax(sa)))]
+    for a, b, cc in cand:
+        if len({a, b, cc}) < 3:
+            continue
+        ab = P[b] - P[a]
+        ab = ab / (np.linalg.norm(ab) or 1.0)
+        nrm = np.cross(P[b] - P[a], P[cc] - P[a])
+        if np.linalg.norm(nrm) < 1e-12:
+            continue
+        nrm = nrm / np.linalg.norm(nrm)
+        across = list(np.argsort(np.abs(ab)))[:2]       # most across AB
+        normal = int(np.argmax(np.abs(nrm)))
+        dofs = [int(nd[i][a]) for i in range(3)] \
+            + [int(nd[i][b]) for i in across] + [int(nd[normal][cc])]
+        if np.linalg.matrix_rank(B[dofs, :], tol=1e-9 * L) == 6:
+            return np.asarray(dofs, np.int64)
+    return None
+
+
 def _linsolve(K, f, D, basis=None):
     """Solve K u = f with the essential dofs in D held at zero.
 
@@ -388,9 +440,21 @@ def _region_facets(m, boundary, pts, mids, pick):
     The polygon arrives as points in space, on the face. Projecting it here
     with the same basis as the facets keeps the two in one frame.
     """
-    raw = pick.get("poly") or []
-    if len(raw) < 3:
+    # CHANGED 2026-11-29: a region can also arrive as "polys", a LIST of
+    # polygons, and a facet must fall inside every one of them. The 3D viewer's
+    # line tool sends one polygon per line drawn across the face: the line,
+    # extended past the face's edges, closed by a wide loop round the side the
+    # user clicked. Inside all of them = on the clicked side of every line, and
+    # the face's own edges bound the rest because only facets lying on this
+    # face's plane are considered at all. The old single "poly" (a closed
+    # outline) still works exactly as before.
+    all_polys = []
+    if len(pick.get("poly") or []) >= 3:
+        all_polys.append(pick["poly"])
+    all_polys += [q for q in (pick.get("polys") or []) if len(q or []) >= 3]
+    if not all_polys:
         return None
+    raw = all_polys[0]
     n = np.array([float(pick.get("nx", 0.0)), float(pick.get("ny", 0.0)),
                   float(pick.get("nz", 0.0))])
     if float(np.linalg.norm(n)) <= 0.0:
@@ -410,18 +474,33 @@ def _region_facets(m, boundary, pts, mids, pick):
     flat = np.abs((rel_f * n[:, None]).sum(axis=0))
     tol = max(float(pick.get("tol", 0.0)), 0.05) * 1e-3
 
+    inside = _inside_polygon(fx, fy, poly)
+    for extra in all_polys[1:]:                 # inside EVERY polygon
+        Q = np.asarray(extra, float) * 1e-3 - c
+        inside &= _inside_polygon(fx, fy, np.stack([Q @ u, Q @ v], axis=1))
+
     align = (fn * n[:, None]).sum(axis=0)
     if signed:
         # Same one-off sign decision as a face pick: the tessellation's winding
         # is arbitrary, so only the relative direction is trusted, and it is
-        # settled on the facet nearest the middle of the drawn region.
-        near = int(np.argmin(flat + np.hypot(fx, fy)))
+        # settled on one reference facet near the middle of the drawn region.
+        # CHANGED 2026-11-29: that reference is chosen among facets that are
+        # ON the plane and INSIDE the region. The middle of a strip or a ring
+        # can sit over a hole, and the nearest facet was then on the hole's
+        # wall, whose normal is square to the face -- one sign wobble there
+        # rejected the entire region (found testing the line tool: a strip
+        # between two lines across a plate with a central hole).
+        # ...and FACING along the plane normal (either way -- the sign is what
+        # is being decided): wall facets touching the face's edge sit within
+        # the plane tolerance too.
+        cand = np.where((flat <= tol) & inside & (np.abs(align) >= 0.86))[0]
+        pool = cand if cand.size else np.arange(flat.size)
+        near = int(pool[np.argmin(flat[pool] + np.hypot(fx[pool], fy[pool]))])
         if float(align[near]) < 0.0:
             align = -align
     else:
         align = np.abs(align)
-
-    keep = (flat <= tol) & (align >= 0.86) & _inside_polygon(fx, fy, poly)
+    keep = (flat <= tol) & (align >= 0.86) & inside
     if keep.any():
         return boundary[keep]
     # Nothing inside the outline. Returning an empty set would drop the
@@ -758,9 +837,17 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
 
                 parts.append(asm(pressload, FacetBasis(m, e, facets=sel,
                                                        intorder=2)))
-                used.append(sel)
+                # CHANGED 2026-11-29: a pressure-only face is NOT added to the
+                # load collar that is left out of the reported peak. That
+                # collar exists for forces on small areas, whose local stress
+                # is an artefact of where the force was put. Pressure is a
+                # smooth load spread over the whole face with no singularity,
+                # and the face it acts on is usually the hottest place in the
+                # part -- the bore of a pipe. Excluding it reported a 40 MPa
+                # pipe's bore 18% low (76.4 vs Lame's 93.3 MPa von Mises).
                 if not (q.get("fx") or q.get("fy") or q.get("fz")):
                     continue
+                used.append(sel)
             din = q.get("dir_in")
             if q.get("fx") or q.get("fy") or q.get("fz"):
                 vec = np.array([float(q.get("fx") or 0.0),
@@ -791,12 +878,13 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
         if parts:
             for vec in parts:
                 f = f + vec
-            lf_all = np.unique(np.concatenate(used))
-            try:
-                vids = np.unique(np.asarray(m.facets)[:, lf_all])
-                load_nodes[vids[(vids >= 0) & (vids < N)]] = True
-            except Exception:
-                pass
+            if used:                    # empty when every load is pressure
+                lf_all = np.unique(np.concatenate(used))
+                try:
+                    vids = np.unique(np.asarray(m.facets)[:, lf_all])
+                    load_nodes[vids[(vids >= 0) & (vids < N)]] = True
+                except Exception:
+                    pass
             applied = "picked features"
         else:
             applied = "picked features matched no surface"
@@ -845,6 +933,34 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
                     f[basis.nodal_dofs[i][idx]] += -load * load_ax[i] / idx.size
                 load_nodes[idx] = True
             applied = "lumped nodal (no facets found)"
+
+    # ---- self-balanced loads with no support: three pins --------------
+    # ADDED 2026-11-29. A pipe under internal pressure, or a part pulled by
+    # equal and opposite forces, needs no support: the loads cancel. But with
+    # nothing held the stiffness matrix is singular (the part could float or
+    # spin), and before this the load-case guess clamped one end instead,
+    # which is a different problem with a different answer. When the user
+    # placed loads, placed NO support, and those loads balance, the part is
+    # held by three pins -- 6 single-component constraints in a 3-2-1 pattern,
+    # exactly enough to stop it floating and no more. A statically determinate
+    # set like that carries no reaction under a balanced load, so it changes
+    # nothing in the stress; the Lame check in tools/validate3d.py is the
+    # proof (the answer matches the closed form only if the pins are idle).
+    support_note = None
+    if load_picks and not sup_picks and applied == "picked features":
+        pins = _balanced_pins(basis, p, f)
+        if pins is not None:
+            D = pins
+            fixed_nodes = np.zeros(N, bool)       # no clamp collar to exclude
+            support_note = (
+                "No support was marked and the loads balance, so the part is "
+                "held by three pins that only stop it floating; they carry "
+                "no load.")
+        else:
+            support_note = (
+                "No support was marked, so one end was held by the load-case "
+                "guess. Mark a support -- or, if the loads should balance on "
+                "their own (pressure, equal and opposite forces), check them.")
 
     u, solver_name = _linsolve(K, f, D, basis=basis)
 
@@ -1055,6 +1171,7 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
         "singular_nodes_excluded": singular,
         "element": "P2 tet (quadratic)" if quadratic else "P1 tet (linear)",
         "load_applied_as": applied,
+        "support_note": support_note,                     # ADDED 2026-11-29
         # Echoed so the viewer can show whether a ray-picked point actually
         # landed on the solver's surface. The tessellation on screen and the
         # tetrahedral surface underneath are different meshes, so a click that

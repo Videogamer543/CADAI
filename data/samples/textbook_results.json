@@ -1,0 +1,91 @@
+{
+ "generated": "2026-11-29",
+ "cases": {
+  "kirsch": {
+   "rows": [
+    {
+     "name": "Peak at the edge of the hole",
+     "textbook_mpa": 9.8898,
+     "cadai_mpa": 9.7055,
+     "error_pct": -1.86
+    }
+   ],
+   "elapsed_s": 6.24,
+   "n_elems": 8556,
+   "element": "P2 tet (quadratic)",
+   "solver": "CG + AMG (pyamg)",
+   "support_note": null
+  },
+  "cantilever": {
+   "rows": [
+    {
+     "name": "Top/bottom surface at x = 60 mm",
+     "textbook_mpa": 21.0,
+     "cadai_mpa": 21.01,
+     "error_pct": 0.05
+    },
+    {
+     "name": "Top/bottom surface at x = 100 mm",
+     "textbook_mpa": 15.0,
+     "cadai_mpa": 15.0121,
+     "error_pct": 0.08
+    },
+    {
+     "name": "Top/bottom surface at x = 140 mm",
+     "textbook_mpa": 9.0,
+     "cadai_mpa": 9.0115,
+     "error_pct": 0.13
+    }
+   ],
+   "elapsed_s": 2.12,
+   "n_elems": 3325,
+   "element": "P2 tet (quadratic)",
+   "solver": "CG + AMG (pyamg)",
+   "support_note": null
+  },
+  "curved": {
+   "rows": [
+    {
+     "name": "Inner edge, halfway round",
+     "textbook_mpa": 86.4895,
+     "cadai_mpa": 85.6191,
+     "error_pct": -1.01
+    },
+    {
+     "name": "Outer edge, halfway round",
+     "textbook_mpa": 65.993,
+     "cadai_mpa": 66.3155,
+     "error_pct": 0.49
+    }
+   ],
+   "elapsed_s": 2.06,
+   "n_elems": 3116,
+   "element": "P2 tet (quadratic)",
+   "solver": "CG + AMG (pyamg)",
+   "support_note": null
+  },
+  "lame": {
+   "rows": [
+    {
+     "name": "Bore wall (von Mises)",
+     "textbook_mpa": 93.3333,
+     "cadai_mpa": 92.8223,
+     "error_pct": -0.55
+    },
+    {
+     "name": "Outside wall (von Mises)",
+     "textbook_mpa": 26.6667,
+     "cadai_mpa": 26.5436,
+     "error_pct": -0.46
+    }
+   ],
+   "elapsed_s": 3.04,
+   "n_elems": 4631,
+   "element": "P2 tet (quadratic)",
+   "solver": "CG + AMG (pyamg)",
+   "support_note": "No support was marked and the loads balance, so the part is held by three pins that only stop it floating; they carry no load."
+  }
+ },
+ "mean_abs_error_pct": 0.58,
+ "worst_abs_error_pct": 1.86
+}

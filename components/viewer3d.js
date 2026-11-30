@@ -300,8 +300,10 @@ function postPick(p){
   if(p.role === 'load' && !p.pressure && p.dir_in) q.dir_in = p.dir_in.map(v => +v.toFixed(5));
   if(p.shape === 'plane')
     Object.assign(q, {shape: 'plane', nx: p.nx, ny: p.ny, nz: p.nz, tol: p.tol || 0.6});
-  else if(p.shape === 'region' && p.poly && p.poly.length >= 3)
+  else if(p.shape === 'region' && p.poly && p.poly.length >= 3){
     Object.assign(q, {shape: 'region', nx: p.nx, ny: p.ny, nz: p.nz, poly: p.poly, tol: p.tol || 0.6});
+    if(p.polys && p.polys.length) q.polys = p.polys;     // ADDED 2026-11-29: line regions
+  }
   else if(p.shape === 'patch' && p.pts && p.pts.length)
     Object.assign(q, {shape: 'patch', pts: p.pts.map(a => a.map(v => +v.toFixed(4)))});
   return q;
@@ -564,22 +566,60 @@ function drawPicks(S, ctx, P){
       ctx.moveTo(q[0] - 4, q[1]); ctx.lineTo(q[0], q[1] + 5); ctx.lineTo(q[0] + 4, q[1]);
     }
     ctx.stroke(); ctx.restore();
-    if(p.shape === 'region' && p.poly && p.poly.length >= 3){
+    if(p.shape === 'region' && p.cuts && p.cuts.length){
+      // line regions: draw the lines (their polygons reach far off the part)
+      ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = on ? 2.4 : 1.8;
+      for(const ln of p.cuts){
+        ctx.beginPath();
+        ln.forEach((w, k) => {const z = P.S(P.rot(w)); if(k) ctx.lineTo(z[0], z[1]); else ctx.moveTo(z[0], z[1])});
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if(p.shape === 'region' && p.poly && p.poly.length >= 3){
       ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = on ? 2.4 : 1.8; ctx.beginPath();
       p.poly.forEach((w, k) => {const z = P.S(P.rot(w)); if(k) ctx.lineTo(z[0], z[1]); else ctx.moveTo(z[0], z[1])});
       ctx.closePath(); ctx.stroke(); ctx.restore();
     }
   }
   const SK = S.SKETCH;
-  if(SK && SK.pts.length){
-    const col = COL[SK.role];
-    ctx.save(); ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 2; ctx.beginPath();
-    SK.pts.forEach((w, k) => {const z = P.S(P.rot(w)); if(k) ctx.lineTo(z[0], z[1]); else ctx.moveTo(z[0], z[1])});
-    if(SK.pts.length >= 3){ctx.globalAlpha = .55; ctx.closePath()}
-    ctx.stroke(); ctx.globalAlpha = 1;
-    SK.pts.forEach((w, k) => {const z = P.S(P.rot(w));
-      ctx.beginPath(); ctx.arc(z[0], z[1], k ? 3.2 : 5, 0, 6.2832);
-      if(k) ctx.fill(); else {ctx.lineWidth = 2; ctx.stroke()}});
+  if(SK){
+    const col = COL[SK.role], T3 = q => P.S(P.rot(to3(SK, q)));
+    ctx.save(); ctx.strokeStyle = col; ctx.fillStyle = col;
+    // preview: the facets the region will use
+    if(SK.sel && SK.sel.length){
+      ctx.globalAlpha = 0.42;
+      for(const ti of SK.sel){
+        const t = T.tris[ti]; if(!t) continue;
+        const a = P.S(P.rot(T.verts[t[0]])), b = P.S(P.rot(T.verts[t[1]])), c = P.S(P.rot(T.verts[t[2]]));
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.lineTo(c[0], c[1]); ctx.closePath(); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // finished lines: solid where clicked, dashed where extended to the edges
+    ctx.lineWidth = 2.2;
+    for(const ln of SK.lines){
+      const sh = ln.shown, m = sh.length;
+      ctx.setLineDash([5, 4]); ctx.beginPath();
+      let z = T3(sh[0]); ctx.moveTo(z[0], z[1]); z = T3(sh[1]); ctx.lineTo(z[0], z[1]);
+      z = T3(sh[m - 2]); ctx.moveTo(z[0], z[1]); z = T3(sh[m - 1]); ctx.lineTo(z[0], z[1]); ctx.stroke();
+      ctx.setLineDash([]); ctx.beginPath();
+      ln.pts.forEach((q, k) => {const w = T3(q); if(k) ctx.lineTo(w[0], w[1]); else ctx.moveTo(w[0], w[1])});
+      ctx.stroke();
+    }
+    // the line being drawn
+    if(SK.cur.length){
+      ctx.beginPath();
+      SK.cur.forEach((q, k) => {const w = T3(q); if(k) ctx.lineTo(w[0], w[1]); else ctx.moveTo(w[0], w[1])});
+      ctx.stroke();
+      SK.cur.forEach((q, k) => {const w = T3(q);
+        ctx.beginPath(); ctx.arc(w[0], w[1], k ? 3.2 : 5, 0, 6.2832);
+        if(k) ctx.fill(); else {ctx.lineWidth = 2; ctx.stroke()}});
+    }
+    if(SK.seed){
+      const w = T3(SK.seed);
+      ctx.beginPath(); ctx.arc(w[0], w[1], 4.5, 0, 6.2832); ctx.fillStyle = '#fff'; ctx.fill();
+      ctx.lineWidth = 2; ctx.stroke();
+    }
     ctx.restore();
   }
 }
@@ -610,13 +650,23 @@ function hint(S, msg, sticky){
   if(S.dom) S.dom.hint.textContent = S.hint || defaultHint(S);
 }
 function defaultHint(S){
-  if(S.SKETCH) return 'Region: click round the area on this face · click the first point or press Enter to close · Esc cancels.';
+  if(S.SKETCH){
+    const SK = S.SKETCH;
+    if(SK.phase === 'side')
+      return SK.seed
+        ? 'Region: tinted area is what will be used · Enter places it · click elsewhere to switch side · L draws another line · Backspace removes the last line · Esc cancels.'
+        : 'Region: click inside the face on the side you want · L draws another line · Backspace removes the last line · Esc cancels.';
+    return SK.cur.length
+      ? 'Line: keep clicking points · double-click or Enter ends the line (it extends to the face edges)' +
+        (SK.lines.length ? '' : ' · or click the first point to close an outline') + ' · Backspace undoes a point · Esc cancels.'
+      : 'Line: click points across the face · double-click or Enter ends it · Esc cancels.';
+  }
   if(S.pickMode === 'off')
     return S.res && S.show === 'stress'
       ? 'Click the part to read the von Mises stress at that spot. Choose Supported or Bears load above to place conditions.'
       : 'Choose Supported or Bears load above, then click the part. Drag to rotate · right-drag or Shift-drag to pan · scroll to zoom.';
   const what = S.pickMode === 'fixed' ? 'support' : 'load';
-  if(S.pickShape === 'region') return 'Region: click a flat face to start the outline of the ' + what + ' area.';
+  if(S.pickShape === 'region') return 'Region: click a flat face to start drawing a line across it — the ' + what + ' area is bounded by your lines and the face edges.';
   return 'Click the part to place a ' + what + (S.pickShape === 'face' ? ' on the whole face under the cursor.' : ' at that spot.') +
          ' Click a marker to select it, drag it to move it, Backspace to delete.';
 }
@@ -646,35 +696,157 @@ function afterChange(S, send = true){
   renderList(S); render(S); if(send) sendPicks(S);
 }
 
-function finishRegion(S){
+/* ---- Region: lines across a face (CHANGED 2026-11-29) -------------------
+   The region used to be only a closed outline clicked round on a face. Now
+   it can be cut out with LINES: each line drawn across the face (extended
+   straight to the face's edges if it stops short) splits the face, and the
+   user clicks the piece they want. The piece is bounded by the lines and by
+   the face's own edges, which is how a region on a real part is usually
+   described ("the strip between these two lines", "everything right of here").
+
+   How the solver gets it: each line becomes one polygon covering the chosen
+   side -- the line, extended far past the face, closed by a wide arc round
+   that side. A facet belongs to the region when it is inside EVERY polygon
+   (app/fem3d.py _region_facets, "polys"). The face's edges need no polygon:
+   the solver only considers facets lying on this face's plane. The tinted
+   preview runs the same inside-all test on the viewer's own triangles, so
+   what is tinted is what gets held or loaded.
+
+   Closing a line back on its first point (before any line is finished) still
+   makes an outline, exactly as before. */
+
+function sketchTris(S){
   const SK = S.SKETCH;
-  if(!SK || SK.pts.length < 3){hint(S, 'A region needs at least three points.'); return false}
-  const f = SK.face, b = SK.basis, c = [f.x, f.y, f.z], T = S.tess;
-  const poly2 = SK.pts.map(p => projTo2(b, c, p));
-  const inside = [];
-  for(const ti of (f.tri || [])){
-    const g = triGeom(T, ti), q = projTo2(b, c, g.c);
-    if(inPoly2(q[0], q[1], poly2)) inside.push({ti, g});
+  if(SK.tri2) return SK.tri2;
+  const T = S.tess, b = SK.basis, c = SK.c;
+  SK.tri2 = (SK.face.tri || []).map(ti => {
+    const t = T.tris[ti];
+    return {ti, P: [projTo2(b, c, T.verts[t[0]]), projTo2(b, c, T.verts[t[1]]), projTo2(b, c, T.verts[t[2]])],
+            g: projTo2(b, c, triGeom(T, ti).c)};
+  });
+  return SK.tri2;
+}
+function inTri2(p, a, b, c){
+  const d = (x, y, z) => (x[0] - z[0]) * (y[1] - z[1]) - (y[0] - z[0]) * (x[1] - z[1]);
+  const d1 = d(p, a, b), d2 = d(p, b, c), d3 = d(p, c, a);
+  return !(((d1 < 0) || (d2 < 0) || (d3 < 0)) && ((d1 > 0) || (d2 > 0) || (d3 > 0)));
+}
+function onFace2(S, p){
+  for(const t of sketchTris(S)) if(inTri2(p, t.P[0], t.P[1], t.P[2])) return true;
+  return false;
+}
+/* Walk from p along dir until the next step would leave the face. */
+function toEdge2(S, p, dir){
+  const h = S.tess.span / 500, l = Math.hypot(dir[0], dir[1]) || 1, d = [dir[0] / l, dir[1] / l];
+  if(!onFace2(S, p)) return p;
+  let q = p;
+  for(let k = 0; k < 1500; k++){
+    const nx = [q[0] + d[0] * h, q[1] + d[1] * h];
+    if(!onFace2(S, nx)) break;
+    q = nx;
   }
-  const stepR = Math.max(1, Math.ceil(inside.length / 60)), pts = [];
-  for(let i = 0; i < inside.length; i += stepR){
-    const g = inside[i].g;
-    pts.push([g.c[0], g.c[1], g.c[2], f.nx, f.ny, f.nz]);
+  return q;
+}
+/* The line as drawn on screen: the clicked points plus the straight
+   extensions to the face's edges. */
+function shownLine(S, pts){
+  const n = pts.length;
+  const d0 = [pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]];
+  const d1 = [pts[n - 1][0] - pts[n - 2][0], pts[n - 1][1] - pts[n - 2][1]];
+  return [toEdge2(S, pts[0], d0)].concat(pts, [toEdge2(S, pts[n - 1], d1)]);
+}
+/* Polygon covering the side of one line that holds `seed`. Both ends run 8
+   part-lengths past the face; a 16-part-length arc closes it round one side
+   or the other, and the side containing the seed is kept. */
+function sidePoly2(line, seed, span){
+  const n = line.length, E = 8 * span, R = 16 * span;
+  const d0 = [line[0][0] - line[1][0], line[0][1] - line[1][1]], l0 = Math.hypot(d0[0], d0[1]) || 1;
+  const d1 = [line[n - 1][0] - line[n - 2][0], line[n - 1][1] - line[n - 2][1]], l1 = Math.hypot(d1[0], d1[1]) || 1;
+  const A = [line[0][0] + d0[0] / l0 * E, line[0][1] + d0[1] / l0 * E];
+  const B = [line[n - 1][0] + d1[0] / l1 * E, line[n - 1][1] + d1[1] / l1 * E];
+  const path = [A].concat(line, [B]);
+  const aB = Math.atan2(B[1], B[0]), aA = Math.atan2(A[1], A[0]);
+  for(const sgn of [1, -1]){
+    let da = aA - aB;
+    if(sgn > 0){while(da <= 0) da += 2 * Math.PI} else {while(da >= 0) da -= 2 * Math.PI}
+    const arc = [];
+    for(let i = 0; i <= 48; i++){const a = aB + da * i / 48; arc.push([R * Math.cos(a), R * Math.sin(a)])}
+    const poly = path.concat(arc);
+    if(inPoly2(seed[0], seed[1], poly)) return poly;
   }
+  return null;
+}
+function updateSketchSel(S){
+  const SK = S.SKETCH;
+  SK.polys = null; SK.sel = [];
+  if(!SK.seed || !SK.lines.length) return;
+  const polys = SK.lines.map(l => sidePoly2(l.pts, SK.seed, S.tess.span));
+  if(polys.some(q => !q)) return;
+  SK.polys = polys;
+  SK.sel = sketchTris(S).filter(t => polys.every(q => inPoly2(t.g[0], t.g[1], q))).map(t => t.ti);
+}
+function to3(SK, q){
+  const b = SK.basis, c = SK.c;
+  return [0, 1, 2].map(i => c[i] + q[0] * b.u[i] + q[1] * b.v[i]);
+}
+/* Shared tail of both region kinds: samples, marker position, the pick. */
+function placeRegionPick(S, extra, triIds, label){
+  const SK = S.SKETCH, f = SK.face, T = S.tess;
+  const stepR = Math.max(1, Math.ceil(triIds.length / 60)), pts = [];
   let cx = 0, cy = 0, cz = 0;
-  for(const p of SK.pts){cx += p[0]; cy += p[1]; cz += p[2]}
-  const k = SK.pts.length;
-  const q = applyLoadSpec(S, {role: SK.role, shape: 'region', x: cx / k, y: cy / k, z: cz / k,
-    nx: f.nx, ny: f.ny, nz: f.nz, poly: SK.pts.map(p => p.map(v => +v.toFixed(4))),
-    pts, tri: inside.map(o => o.ti), r: f.r,
-    tol: Math.min(Math.max(T.span * 0.002, 0.15), 0.8),
-    label: 'region (' + k + ' points)'});
+  for(let i = 0; i < triIds.length; i++){
+    const g = triGeom(T, triIds[i]);
+    cx += g.c[0]; cy += g.c[1]; cz += g.c[2];
+    if(i % stepR === 0) pts.push([g.c[0], g.c[1], g.c[2], f.nx, f.ny, f.nz]);
+  }
+  const k = Math.max(triIds.length, 1);
+  const q = applyLoadSpec(S, Object.assign({role: SK.role, shape: 'region', x: cx / k, y: cy / k, z: cz / k,
+    nx: f.nx, ny: f.ny, nz: f.nz, pts, tri: triIds, r: f.r,
+    tol: Math.min(Math.max(T.span * 0.002, 0.15), 0.8), label}, extra));
   S.picks.push(q); S.SEL = S.picks.length - 1; S.SKETCH = null;
-  hint(S, 'Region placed — ' + inside.length + ' facets inside it.');
+  hint(S, 'Region placed — ' + triIds.length + ' facets inside it.');
   afterChange(S);
   return true;
 }
-
+/* A line closed back on its first point: the inside of that outline (the
+   original region behaviour). */
+function finishLoop(S){
+  const SK = S.SKETCH;
+  if(SK.cur.length < 3){hint(S, 'An outline needs at least three points.'); return false}
+  const poly2 = SK.cur;
+  const inside = sketchTris(S).filter(t => inPoly2(t.g[0], t.g[1], poly2)).map(t => t.ti);
+  return placeRegionPick(S, {poly: poly2.map(q => to3(SK, q).map(v => +v.toFixed(4)))}, inside,
+                         'region (outline, ' + poly2.length + ' points)');
+}
+/* Lines plus a chosen side. */
+function finishRegion(S){
+  const SK = S.SKETCH;
+  if(!SK) return false;
+  if(SK.phase === 'draw' && SK.cur.length >= 2){endLine(S); return false}
+  if(!SK.lines.length){hint(S, 'Draw a line across the face first (click points, double-click to end it).'); return false}
+  if(!SK.seed){hint(S, 'Click inside the face on the side you want first.', true); return false}
+  if(!SK.sel.length){hint(S, 'That side has no part of the face in it — click another spot.', true); return false}
+  const polys3 = SK.polys.map(P => P.map(q => to3(SK, q).map(v => +v.toFixed(3))));
+  const n = SK.lines.length;
+  return placeRegionPick(S, {poly: polys3[0], polys: polys3,
+    cuts: SK.lines.map(l => l.shown.map(q => to3(SK, q)))}, SK.sel,
+    'region (' + n + ' line' + (n > 1 ? 's' : '') + ')');
+}
+function endLine(S){
+  const SK = S.SKETCH;
+  if(!SK || SK.phase !== 'draw') return;
+  const cur = SK.cur, eps = S.tess.span * 0.004;
+  // a double-click also delivered two clicks: drop the repeated end points
+  while(cur.length >= 2){
+    const a = cur[cur.length - 1], b = cur[cur.length - 2];
+    if(Math.hypot(a[0] - b[0], a[1] - b[1]) < eps) cur.pop(); else break;
+  }
+  if(cur.length < 2){hint(S, 'A line needs at least two points.', true); return}
+  SK.lines.push({pts: cur.slice(), shown: shownLine(S, cur)});
+  SK.cur = []; SK.phase = 'side';
+  updateSketchSel(S);
+  hint(S, '', true); render(S);
+}
 function regionClick(S, mx, my){
   const T = S.tess, hit = pickAt(S, T, mx, my);
   if(!hit){hint(S, 'Click on the solid itself.'); return}
@@ -684,15 +856,20 @@ function regionClick(S, mx, my){
       hint(S, 'Start a region on a flat face — a curved one has no single plane to draw on.');
       return;
     }
-    S.SKETCH = {role: S.pickMode, face: f, basis: planeBasis([f.nx, f.ny, f.nz]), pts: []};
+    S.SKETCH = {role: S.pickMode, face: f, basis: planeBasis([f.nx, f.ny, f.nz]), c: [f.x, f.y, f.z],
+                lines: [], cur: [], seed: null, polys: null, sel: [], phase: 'draw'};
   }
-  const b = S.SKETCH.basis, c = [S.SKETCH.face.x, S.SKETCH.face.y, S.SKETCH.face.z];
-  const p = onPlane(b, c, hit.p);
-  if(S.SKETCH.pts.length >= 3){
-    const a = S.SKETCH.pts[0];
-    if(Math.hypot(p[0] - a[0], p[1] - a[1], p[2] - a[2]) < T.span * 0.03){finishRegion(S); return}
+  const SK = S.SKETCH, p2 = projTo2(SK.basis, SK.c, hit.p);
+  if(SK.phase === 'side'){
+    if(!onFace2(S, p2)){hint(S, 'Click inside the face, on the side you want.', true); return}
+    SK.seed = p2; updateSketchSel(S); hint(S, '', true); render(S);
+    return;
   }
-  S.SKETCH.pts.push(p);
+  if(SK.cur.length >= 3 && !SK.lines.length){
+    const a = SK.cur[0];
+    if(Math.hypot(p2[0] - a[0], p2[1] - a[1]) < T.span * 0.03){finishLoop(S); return}
+  }
+  SK.cur.push(p2);
   hint(S, '', true); render(S);
 }
 
@@ -821,6 +998,10 @@ function build(S, host, height){
   });
   cv.addEventListener('contextmenu', e => e.preventDefault());
   cv.addEventListener('click', e => {const [mx, my] = xy(e); solidClick(S, mx, my)});
+  // ADDED 2026-11-29: double-click ends the line being drawn in a region.
+  cv.addEventListener('dblclick', e => {
+    if(S.SKETCH && S.SKETCH.phase === 'draw'){e.preventDefault(); endLine(S)}
+  });
   cv.addEventListener('wheel', e => {
     e.preventDefault();
     S.v.zoom = Math.max(0.3, Math.min(6, S.v.zoom * (e.deltaY < 0 ? 1.1 : 0.9))); render(S);
@@ -882,8 +1063,21 @@ function dragMarker(S, e){
 
 function key(S, e){
   if(S.SKETCH){
+    const SK = S.SKETCH;
     if(e.key === 'Enter'){e.preventDefault(); finishRegion(S); return}
     if(e.key === 'Escape'){e.preventDefault(); S.SKETCH = null; hint(S, 'Region cancelled.'); render(S); return}
+    if((e.key === 'l' || e.key === 'L') && SK.phase === 'side'){
+      e.preventDefault(); SK.phase = 'draw'; hint(S, '', true); render(S); return;
+    }
+    if(e.key === 'Backspace' || e.key === 'Delete'){
+      e.preventDefault();
+      if(SK.phase === 'draw' && SK.cur.length) SK.cur.pop();
+      else if(SK.lines.length){
+        SK.lines.pop(); SK.phase = SK.lines.length ? 'side' : 'draw'; updateSketchSel(S);
+      }
+      hint(S, '', true); render(S); return;
+    }
+    return;
   }
   if(e.key !== 'Backspace' && e.key !== 'Delete') return;
   if(S.SEL == null || S.SEL < 0 || S.SEL >= S.picks.length){S.SEL = null; return}
