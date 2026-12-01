@@ -27,15 +27,27 @@ Each runs at four mesh densities, so the report shows not just the error but
 which way it is moving. An answer that is 6% off and converging is a different
 statement from one that is 6% off and flat.
 
+A fifth study, the L-bracket, has no closed form on purpose: a sharp
+reentrant corner is singular, and the same corner with a 1 mm and a 2 mm
+fillet shows what a real (finite) answer looks like next to it. It is refined
+six times on a mesh graded towards the corner.
+
     python tools/validate.py              everything, with plots
     python tools/validate.py --no-plots   numbers only, no matplotlib
     python tools/validate.py --case kirsch
 
-Writes validation_report.md and validation_*.png next to the repo root.
+Writes, next to the repo root:
+  validation_report.md      the readable report
+  validation_results.csv    every refinement level of every case: element
+                            size, the stress read, the reference, % error
+                            (ADDED 2026-11-30)
+  validation_summary.pdf    one-page 2x2 summary figure (ADDED 2026-11-30)
+  validation_*.png          one convergence plot per case
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import math
 import os
 import sys
@@ -157,7 +169,9 @@ def case_kirsch():
         # own concentration and it is not the one being measured.
         got = vm_near(r, L / 2, w / 2, a * 1.35)
         rows.append({"h": r["_h_mm"], "n": r["_n"], "got": got,
-                     "kt_gross": got / s_gross, "kt_net": got / s_net})
+                     "kt_gross": got / s_gross, "kt_net": got / s_net,
+                     "peak_rep": r["peak_vm"],
+                     "readings": [("peak at hole rim", got, want)]})
     return {
         "name": "Kirsch - hole in a plate, uniaxial tension",
         "want": want, "want_label": "Kt_net = %.3f (Peterson, d/w = %.3f)"
@@ -199,16 +213,19 @@ def case_cantilever():
     for tgt in LEVELS:
         r = solve(ext, holes=[], tgt=tgt, load_case="cantilever",
                   orientation="horizontal", load=P)
-        errs, got0 = [], None
+        errs, got0, readings = [], None, []
         for fr in stations:
             x_m = (L_mm - fr * L_mm) * 1e-3       # distance from the free end
             want = P * x_m * c / I
             got = vm_near(r, fr * L, b, 0.03 * L)
             errs.append(100.0 * (got - want) / want)
+            readings.append(("extreme fibre at %.0f%% of span" % (100 * fr),
+                             got, want))
             if fr == 0.45:
                 got0, want0 = got, want
         rows.append({"h": r["_h_mm"], "n": r["_n"], "got": got0,
-                     "want": want0, "errs": errs})
+                     "want": want0, "errs": errs, "peak_rep": r["peak_vm"],
+                     "readings": readings})
     return {
         "name": "Cantilever - sigma = Mc/I",
         "want": rows[-1]["want"],
@@ -292,7 +309,10 @@ def case_curved():
         # Crown of the arch, 90 degrees from both ends.
         gi = vm_near(r, cx, cy + ri_mm * PPM, 0.10 * h_mm * PPM)
         go = vm_near(r, cx, cy + ro_mm * PPM, 0.10 * h_mm * PPM)
-        rows.append({"h": r["_h_mm"], "n": r["_n"], "got": gi, "outer": go})
+        rows.append({"h": r["_h_mm"], "n": r["_n"], "got": gi, "outer": go,
+                     "peak_rep": r["peak_vm"],
+                     "readings": [("inner fibre at crown", gi, want_i),
+                                  ("outer fibre at crown", go, want_o)]})
     return {
         "name": "Curved beam - Winkler-Bach",
         "want": want_i,
@@ -364,7 +384,9 @@ def case_lame():
         # gradient instead of the station. See vm_at_radius.
         prof = [vm_at_radius(r, cx, cy, rr) for rr in radii]
         rows.append({"h": r["_h_mm"], "n": r["_n"], "got": prof[0],
-                     "prof": prof})
+                     "prof": prof, "peak_rep": r["peak_vm"],
+                     "readings": [("von Mises at r = %.1f mm" % rr, g, vm(rr))
+                                  for rr, g in zip(radii, prof)]})
     return {
         "name": "Lame - thick cylinder, internal pressure",
         "want": vm(radii[0]),
@@ -379,55 +401,214 @@ def case_lame():
 
 
 # ===========================================================================
-# 5. The reentrant corner - a singularity, demonstrated rather than hidden
+# 5. L-bracket - sharp reentrant corner vs 1 mm and 2 mm fillets
 # ===========================================================================
-def case_corner():
-    """An L with a sharp inside corner. The peak should NOT converge.
+#
+# CHANGED 2026-11-30: replaces the earlier four-level sharp-corner check.
+#
+# A sharp inside corner has no right answer, and that is the point. Linear
+# elasticity there gives stress ~ r^(lambda - 1) with lambda ~ 0.544 for a
+# 270-degree wedge, unbounded at the corner itself, so every refinement finds
+# a bigger number and the node value is a property of the mesh, not the part.
+# Two honest readings sit beside it:
+#   * the stress at a FIXED distance (1 mm) from the corner, which converges,
+#     because at any finite distance the field is finite;
+#   * the same corner with a real fillet (1 mm, 2 mm), whose peak is finite
+#     and does converge -- the number a designer should actually use.
+#
+# Uniform refinement cannot do this study: resolving a 1 mm fillet needs
+# elements of a few hundredths of a millimetre at the corner, which over a
+# 120 mm bracket would be millions of triangles. The mesh is GRADED instead:
+# element size h_c at the corner, growing linearly with distance (BRACKET_GROW
+# per mm) up to BRACKET_H_FAR. The x axis for this study is therefore the
+# element size MEASURED at the corner, the size that governs the answer.
 
-    This one has no right answer, and that is the point. Linear elasticity at a
-    sharp reentrant corner gives stress that goes as r^(lambda-1) with lambda <
-    1, which is unbounded at the corner itself. Every refinement finds a bigger
-    number. A tool that reported that number as "the stress" would get
-    arbitrarily more alarming the harder it worked, and would be wrong every
-    time.
+BRACKET_A_MM = 120.0          # arm length (outside)
+BRACKET_T_MM = 36.0           # arm width
+BRACKET_P = 600.0             # N, transverse load on the free arm's end
+BRACKET_FILLETS = (0.0, 1.0, 2.0)
+# Corner element sizes, halving: six levels (the request was at least five).
+BRACKET_H = (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125)
+BRACKET_GROW = 0.20           # mm of element size per mm of distance
+BRACKET_H_FAR = 3.0           # mm, cap in open stock
+PROBE_MM = 1.0                # the fixed-distance reading on the sharp corner
+# Williams (1952): at a 270-degree reentrant corner the stress grows as
+# r^(lambda - 1), lambda = 0.5445 for the symmetric mode. So on a log-log plot
+# of corner peak against element size the slope should approach -(1 - lambda).
+WILLIAMS_SLOPE = -(1.0 - 0.5445)
 
-    Two honest readings are printed beside it: the stress at a fixed small
-    distance from the corner, which does converge, and what the same corner
-    reads with a fillet in it. Reporting either is defensible. Reporting the
-    node value is not.
-    """
-    a = 120.0 * PPM
-    t = 36.0 * PPM
-    ext = [(0, 0), (a, 0), (a, t), (t, t), (t, a), (0, a)]
-    P = 600.0
+
+def singular_slope(rows):
+    """Log-log slope of corner peak vs element size over the finest three
+    levels, for comparison with WILLIAMS_SLOPE."""
+    h = np.log([r["h"] for r in rows[-3:]])
+    g = np.log([r["got"] for r in rows[-3:]])
+    return float(np.polyfit(h, g, 1)[0])
+
+
+def _l_outline(r_fillet, h_c):
+    """L outline in solver pixels. Inside corner at (t, t); material is
+    x < t or y < t. A fillet replaces the corner by a quarter arc of radius r
+    centred at (t + r, t + r). The arc is cut into segments about h_c long
+    (at least 2), so geometry and mesh refine together, as they do in any
+    straight-sided finite-element model."""
+    a, t = BRACKET_A_MM * PPM, BRACKET_T_MM * PPM
+    if r_fillet <= 0:
+        return ([(0, 0), (a, 0), (a, t), (t, t), (t, a), (0, a)],
+                np.array([[t, t]]))
+    r = r_fillet * PPM
+    n = max(2, int(math.ceil((0.5 * math.pi * r_fillet) / h_c)))
+    cx = cy = t + r
+    arc = [(cx + r * math.cos(th), cy + r * math.sin(th))
+           for th in np.linspace(1.5 * math.pi, math.pi, n + 1)]
+    focus = np.array([(cx + r * math.cos(th), cy + r * math.sin(th))
+                      for th in np.linspace(1.5 * math.pi, math.pi, 64)])
+    return ([(0, 0), (a, 0), (a, t)] + arc + [(t, a), (0, a)]), focus
+
+
+def _graded_mesh(ext, focus_px, h_c_mm):
+    """Triangle mesh with edge ~ h_c at `focus_px` (the corner, or the
+    fillet arc), growing linearly away from it. Same Triangle library and
+    30-degree quality bound as app/mesh.py; refined by per-triangle area caps
+    until every triangle meets its local target."""
+    import triangle as tr
+    n = len(ext)
+    A = {"vertices": np.asarray(ext, np.float64),
+         "segments": np.array([[i, (i + 1) % n] for i in range(n)], np.int32)}
+    k = math.sqrt(3.0) / 4.0
+    h_far = BRACKET_H_FAR * PPM
+    B = tr.triangulate(A, "pq30a%gD" % (k * h_far ** 2))
+    v, tt = np.asarray(B["vertices"]), np.asarray(B["triangles"])
+    for _ in range(30):
+        p = v[tt]
+        c = p.mean(axis=1)
+        d = np.full(len(c), np.inf)
+        for f in focus_px:
+            d = np.minimum(d, np.hypot(c[:, 0] - f[0], c[:, 1] - f[1]))
+        h = np.minimum(h_far, (h_c_mm + BRACKET_GROW * d / PPM) * PPM)
+        area = 0.5 * np.abs((p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1])
+                            - (p[:, 2, 0] - p[:, 0, 0]) * (p[:, 1, 1] - p[:, 0, 1]))
+        cap = k * h ** 2
+        over = area > 1.05 * cap
+        if not over.any():
+            break
+        caps = np.where(over, cap, -1.0)
+        B = tr.triangulate({"vertices": v, "triangles": tt,
+                            "segments": np.asarray(B.get("segments", A["segments"])),
+                            "triangle_max_area": caps.reshape(-1, 1)},
+                           "prq30aD")
+        v, tt = np.asarray(B["vertices"]), np.asarray(B["triangles"])
+    return v, tt
+
+
+def _edge_near_mm(v, tt, focus_px, within_px):
+    """Mean edge length (mm) of the triangles whose centroid lies within
+    `within_px` of the focus -- the element size AT the corner."""
+    c = v[tt].mean(axis=1)
+    d = np.full(len(c), np.inf)
+    for f in focus_px:
+        d = np.minimum(d, np.hypot(c[:, 0] - f[0], c[:, 1] - f[1]))
+    sel = tt[d <= within_px]
+    if not len(sel):
+        sel = tt[np.argsort(d)[:20]]
+    e = np.concatenate([np.hypot(*(v[sel[:, i]] - v[sel[:, j]]).T)
+                        for i, j in ((0, 1), (1, 2), (2, 0))])
+    return float(e.mean()) / PPM
+
+
+def _interp_at(v, tt, field, x, y):
+    """Linear interpolation of a nodal field at one point (barycentric)."""
+    p = v[tt]
+    x0, y0 = p[:, 0, 0], p[:, 0, 1]
+    d1 = p[:, 1] - p[:, 0]
+    d2 = p[:, 2] - p[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        l1 = ((x - x0) * d2[:, 1] - (y - y0) * d2[:, 0]) / det
+        l2 = ((y - y0) * d1[:, 0] - (x - x0) * d1[:, 1]) / det
+    l0 = 1.0 - l1 - l2
+    tol = -1e-9
+    hit = np.where((l0 >= tol) & (l1 >= tol) & (l2 >= tol))[0]
+    if not len(hit):
+        return float("nan")
+    i = hit[0]
+    f = np.asarray(field)[tt[i]]
+    return float(l0[i] * f[0] + l1[i] * f[1] + l2[i] * f[2])
+
+
+def case_lbracket():
+    a, t = BRACKET_A_MM * PPM, BRACKET_T_MM * PPM
     corner = (t, t)
-    rows = []
-    for tgt in LEVELS:
-        r = solve(ext, holes=[], tgt=tgt, load_case="cantilever",
-                  orientation="horizontal", load=P)
-        at_node = vm_near(r, corner[0], corner[1], 0.012 * a)
-        # Along the bisector INTO the material. The first version of this
-        # stepped away from the corner in +x and +y, which on an L is the
-        # empty quadrant -- it sampled no nodes at all and read NaN, and the
-        # table printed "nan%" next to a confident sentence about convergence.
-        at_dist = vm_near(r, corner[0] - 0.07 * a, corner[1] - 0.07 * a,
-                          0.025 * a)
-        rows.append({"h": r["_h_mm"], "n": r["_n"], "got": at_node,
-                     "at_dist": at_dist, "peak_rep": r["peak_vm"],
-                     "peak_raw": r["peak_vm_raw"]})
-    return {"name": "Reentrant corner - singular by construction",
-            "rows": rows, "singular": True}
+    # Probe on the bisector INTO the material. The material of the L occupies
+    # 270 degrees round the corner, centred on the (-1, -1) direction.
+    probe = (t - PROBE_MM * PPM / math.sqrt(2.0),
+             t - PROBE_MM * PPM / math.sqrt(2.0))
+    picks = [{"role": "fixed", "x": t / 2, "y": a, "r": 0.55 * t},
+             {"role": "load", "x": a, "y": t / 2, "r": 0.55 * t,
+              "fx": 0.0, "fy": BRACKET_P}]
+    variants = []
+    for rf in BRACKET_FILLETS:
+        rows = []
+        for hc in BRACKET_H:
+            ext, focus = _l_outline(rf, hc)
+            v, tt = _graded_mesh(ext, focus, hc)
+            res = solve_plane_stress(v, tt, E=E, nu=NU, thickness=THK,
+                                     m_per_px=M_PER_PX, load_case="cantilever",
+                                     orientation="horizontal", load=0.0,
+                                     picks=[dict(q) for q in picks])
+            vm = np.asarray(res["von_mises"], float)
+            if vm.size != len(v):
+                raise RuntimeError("solver returned %d nodal values for %d "
+                                   "mesh nodes" % (vm.size, len(v)))
+            # Peak in the corner region: within 5 mm of the corner point.
+            # Far from the grips, so their own concentrations never enter.
+            near = np.hypot(v[:, 0] - corner[0], v[:, 1] - corner[1]) \
+                <= (5.0 + rf) * PPM
+            row = {"h": _edge_near_mm(v, tt, focus, max(2.0 * hc, 0.05) * PPM),
+                   "h_target": hc, "n": int(tt.shape[0]),
+                   "got": float(vm[near].max()), "peak_rep": res["peak_vm"]}
+            if rf == 0:
+                row["at_probe"] = _interp_at(v, tt, vm, *probe)
+            rows.append(row)
+        variants.append({"r": rf, "rows": rows,
+                         "label": "sharp corner" if rf == 0
+                         else "%g mm fillet" % rf})
+    return {"name": "L-bracket - sharp reentrant corner vs fillets",
+            "variants": variants, "singular": True,
+            "rows": variants[0]["rows"]}
 
 
 # ===========================================================================
 CASES = {"kirsch": case_kirsch, "cantilever": case_cantilever,
-         "curved": case_curved, "lame": case_lame, "corner": case_corner}
+         "curved": case_curved, "lame": case_lame, "lbracket": case_lbracket}
+ALIASES = {"corner": "lbracket"}          # the study's old name
+BENCHMARKS = ("kirsch", "cantilever", "curved", "lame")
 
 
 def plot(case, path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    if case.get("variants"):
+        fig, ax = plt.subplots(figsize=(6.0, 3.8), dpi=140)
+        for var, col in zip(case["variants"], ("#dc2626", "#2563eb", "#059669")):
+            ax.plot([r["h"] for r in var["rows"]],
+                    [r["got"] / 1e6 for r in var["rows"]], "o-", color=col,
+                    label=var["label"] + " (peak)")
+        sharp = case["variants"][0]["rows"]
+        ax.plot([r["h"] for r in sharp], [r["at_probe"] / 1e6 for r in sharp],
+                "s--", color="#6b7280", label="sharp, %g mm from corner" % PROBE_MM)
+        ax.set_xscale("log")
+        ax.invert_xaxis()
+        ax.set_xlabel("element size at the corner (mm)")
+        ax.set_ylabel("von Mises (MPa)")
+        ax.set_title(case["name"], fontsize=9)
+        ax.grid(alpha=.25, which="both")
+        ax.legend(fontsize=7)
+        fig.tight_layout()
+        fig.savefig(path)
+        plt.close(fig)
+        return
     rows = case["rows"]
     h = [r["h"] for r in rows]
     g = [r["got"] / 1e6 for r in rows]
@@ -447,13 +628,196 @@ def plot(case, path):
     plt.close(fig)
 
 
+# ===========================================================================
+# CSV and one-page summary -- ADDED 2026-11-30
+# ===========================================================================
+CSV_FIELDS = ["case", "variant", "level", "elements", "element_size_mm",
+              "element_size_measure", "quantity", "cadai_mpa", "reference_mpa",
+              "error_pct"]
+
+
+def csv_rows(key, case):
+    """Every refinement level of one case, one row per reading.
+
+    Benchmarks: element size is the mean edge of the whole (uniform) mesh;
+    one row per closed-form reading, plus the solver's own whole-part reported
+    peak, which has no reference. L-bracket: element size is the mean edge AT
+    the corner (graded mesh); the peak near the corner for each variant, and
+    the stress 1 mm from the sharp corner. No closed form exists for the
+    bracket, so its reference and error columns are empty.
+    """
+    out = []
+
+    def row(variant, lvl, r, measure, qty, val, ref=None):
+        err = "" if ref is None else round(100.0 * (val - ref) / ref, 4)
+        out.append({"case": key, "variant": variant, "level": lvl,
+                    "elements": r["n"], "element_size_mm": round(r["h"], 5),
+                    "element_size_measure": measure, "quantity": qty,
+                    "cadai_mpa": round(val / 1e6, 5),
+                    "reference_mpa": "" if ref is None else round(ref / 1e6, 5),
+                    "error_pct": err})
+
+    if case.get("variants"):
+        for var in case["variants"]:
+            for lvl, r in enumerate(var["rows"], 1):
+                m = "mean edge at the corner"
+                row(var["label"], lvl, r, m, "peak von Mises near the corner",
+                    r["got"])
+                if "at_probe" in r:
+                    row(var["label"], lvl, r, m,
+                        "von Mises %g mm from the corner" % PROBE_MM,
+                        r["at_probe"])
+        return out
+    for lvl, r in enumerate(case["rows"], 1):
+        m = "mean edge, whole mesh"
+        for qty, val, ref in r.get("readings", []):
+            row("", lvl, r, m, qty, val, ref)
+        if "peak_rep" in r:
+            row("", lvl, r, m, "reported peak von Mises (whole part)",
+                r["peak_rep"])
+    return out
+
+
+def write_csv(results, path):
+    rows = []
+    for key, case in results.items():
+        rows += csv_rows(key, case)
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+    return len(rows)
+
+
+def summary_figure(results, path):
+    """One page, 2 x 2:
+      A  |error| vs element size, the four benchmarks, log-log
+      B  sharp-corner peak vs element size
+      C  filleted peaks vs element size
+      D  stress 1 mm from the sharp corner vs element size
+    Panels whose case was not run say so rather than vanishing."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axs = plt.subplots(2, 2, figsize=(8.5, 11.0), dpi=150)
+    (axA, axB), (axC, axD) = axs
+    fig.suptitle("CADAI 2D solver: convergence and validation", fontsize=13,
+                 y=0.985)
+
+    # A -- benchmark error, log-log. The primary reading of each case.
+    labels = {"kirsch": "Kirsch: peak at hole rim",
+              "cantilever": "Cantilever: Mc/I at 45% of span",
+              "curved": "Curved beam: inner fibre",
+              "lame": "Lamé: bore (r = 26 mm)"}
+    marks = {"kirsch": "o", "cantilever": "s", "curved": "^", "lame": "D"}
+    hs_all = []
+    for key in BENCHMARKS:
+        case = results.get(key)
+        if not case:
+            continue
+        h = np.array([r["h"] for r in case["rows"]])
+        e = np.array([abs(100.0 * (r["got"] - r.get("want", case["want"]))
+                          / r.get("want", case["want"])) for r in case["rows"]])
+        # An exact hit (|error| < 0.01%) is drawn on the 0.01% floor so it
+        # stays on a log axis; the floor is labelled on the plot.
+        e = np.maximum(e, 0.01)
+        axA.loglog(h, e, marker=marks[key], label=labels[key])
+        hs_all += list(h)
+    if hs_all:
+        # No slope guide: every benchmark is already within about 1% at the
+        # coarsest mesh, so these curves show the floor of the reading, not
+        # an asymptotic rate -- a guide line would invite the wrong reading.
+        axA.set_ylim(0.007, 20)
+        axA.axhline(0.01, color="#9ca3af", lw=0.8, ls=":")
+        axA.text(0.98, 0.012, "<= 0.01%", transform=axA.get_yaxis_transform(),
+                 ha="right", va="bottom", fontsize=7, color="#6b7280")
+        axA.invert_xaxis()
+        axA.legend(fontsize=7, loc="upper right")
+    else:
+        axA.text(0.5, 0.5, "benchmarks not run", ha="center",
+                 transform=axA.transAxes)
+    axA.set_xlabel("element size, mean edge (mm)")
+    axA.set_ylabel("|error| vs closed form (%)")
+    axA.set_title("A  Benchmark error vs element size", fontsize=10,
+                  loc="left")
+    axA.grid(alpha=.3, which="both")
+
+    br = results.get("lbracket")
+    for ax, title in ((axB, "B  Sharp corner: peak stress"),
+                      (axC, "C  Filleted corner: peak stress"),
+                      (axD, "D  Sharp corner: stress %g mm away" % PROBE_MM)):
+        ax.set_title(title, fontsize=10, loc="left")
+        ax.set_xscale("log")
+        ax.set_xlabel("element size at the corner (mm)")
+        ax.set_ylabel("von Mises (MPa)")
+        ax.grid(alpha=.3, which="both")
+        if not br:
+            ax.text(0.5, 0.5, "L-bracket not run", ha="center",
+                    transform=ax.transAxes)
+    if br:
+        sharp = br["variants"][0]["rows"]
+        h = [r["h"] for r in sharp]
+        pk = [r["got"] / 1e6 for r in sharp]
+        axB.plot(h, pk, "o-", color="#dc2626")
+        axB.annotate("+%.0f%% from coarsest to finest: no limit.\n"
+                     "log-log slope %.2f (finest 3 levels);\n"
+                     "Williams singularity theory: %.3f"
+                     % (100 * (pk[-1] / pk[0] - 1), singular_slope(sharp),
+                        WILLIAMS_SLOPE),
+                     xy=(h[-1], pk[-1]), xytext=(0.04, 0.74),
+                     textcoords="axes fraction", fontsize=8)
+        for var, col in zip(br["variants"][1:], ("#2563eb", "#059669")):
+            hv = [r["h"] for r in var["rows"]]
+            pv = [r["got"] / 1e6 for r in var["rows"]]
+            ch = 100.0 * (pv[-1] / pv[-2] - 1.0)
+            axC.plot(hv, pv, "o-", color=col,
+                     label="%s: %.1f MPa (last step %+.2f%%)"
+                     % (var["label"], pv[-1], ch))
+        axC.legend(fontsize=7, loc="center right")
+        d = [r["at_probe"] / 1e6 for r in sharp]
+        axD.plot(h, d, "s-", color="#6b7280")
+        axD.annotate("finest %.1f MPa, last step %+.2f%%"
+                     % (d[-1], 100.0 * (d[-1] / d[-2] - 1.0)),
+                     xy=(h[-1], d[-1]), xytext=(0.04, 0.85),
+                     textcoords="axes fraction", fontsize=8)
+        for ax in (axB, axC, axD):
+            ax.invert_xaxis()
+    # Plain numbers on the log axes rather than powers of ten.
+    from matplotlib.ticker import FixedLocator, NullFormatter, ScalarFormatter
+    for ax in axs.ravel():
+        lo, hi = sorted(ax.get_xlim())
+        ticks = [t for t in (0.02, 0.03, 0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, 3, 5)
+                 if lo <= t <= hi]
+        if ticks:
+            ax.xaxis.set_major_locator(FixedLocator(ticks))
+            ax.xaxis.set_major_formatter(ScalarFormatter())
+            ax.xaxis.set_minor_formatter(NullFormatter())
+    axA.yaxis.set_major_formatter(ScalarFormatter())
+
+    fig.text(0.5, 0.012,
+             "2D plane stress, quadratic (P2) triangles, E = %.0f GPa, nu = %.2f, "
+             "t = %.2f mm. Benchmarks: uniform meshes, x = mean edge.\n"
+             "L-bracket (%g mm arms, %g mm wide, %g N on the free arm): meshes "
+             "graded towards the corner, x = element size measured at the corner."
+             % (E / 1e9, NU, THK_MM, BRACKET_A_MM, BRACKET_T_MM, BRACKET_P),
+             ha="center", fontsize=7, color="#374151")
+    fig.tight_layout(rect=(0, 0.035, 1, 0.97))
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="validate")
     ap.add_argument("--case", default="all")
     ap.add_argument("--no-plots", action="store_true")
+    ap.add_argument("--csv", default=os.path.join(ROOT, "validation_results.csv"))
+    ap.add_argument("--pdf", default=os.path.join(ROOT, "validation_summary.pdf"))
     args = ap.parse_args()
 
-    names = list(CASES) if args.case == "all" else [args.case]
+    names = list(CASES) if args.case == "all" else \
+        [ALIASES.get(args.case, args.case)]
+    results = {}
     out = ["# CADAI verification against closed-form solutions", "",
            "Material E = %.0f GPa, nu = %.2f, plate thickness %.2f mm. Each "
            "case is run at four mesh densities so the trend is visible, not "
@@ -462,6 +826,7 @@ def main():
     worst = []
     for n in names:
         case = CASES[n]()
+        results[n] = case
         print("=" * 74)
         print(case["name"])
         out.append("## " + case["name"])
@@ -470,32 +835,54 @@ def main():
             print("  " + case["extra"])
             out.append(case["extra"] + "")
             out.append("")
-        if case.get("singular"):
-            print("  %-9s %8s %12s %12s %12s" %
-                  ("edge mm", "elems", "at corner", "7% away", "CADAI peak"))
-            out.append("| edge (mm) | elements | at the corner | 7% away | "
-                       "CADAI's reported peak |")
-            out.append("|---|---|---|---|---|")
-            for r in case["rows"]:
-                print("  %-9.3f %8d %12.1f %12.1f %12.1f"
-                      % (r["h"], r["n"], r["got"] / 1e6, r["at_dist"] / 1e6,
-                         r["peak_rep"] / 1e6))
-                out.append("| %.3f | %d | %.1f | %.1f | %.1f |"
-                           % (r["h"], r["n"], r["got"] / 1e6,
-                              r["at_dist"] / 1e6, r["peak_rep"] / 1e6))
-            first, last = case["rows"][0], case["rows"][-1]
-            grow = 100.0 * (last["got"] - first["got"]) / first["got"]
-            steady = 100.0 * (last["at_dist"] - first["at_dist"]) / first["at_dist"]
-            print("\n  corner node rose %+.0f%% over the refinement - it does "
-                  "not converge, and should not" % grow)
-            print("  the reading 7%% away moved %+.1f%% - that one is a number"
-                  % steady)
-            out += ["", "The corner node rose **%+.0f%%** across the "
-                        "refinement and will keep rising: a sharp reentrant "
-                        "corner is a singularity in linear elasticity, so the "
-                        "node value is a property of the mesh, not the part. "
-                        "The reading a fixed distance away moved %+.1f%% and "
-                        "is a number you can quote." % (grow, steady), ""]
+        if case.get("variants"):
+            for var in case["variants"]:
+                sharp = var["r"] == 0
+                print("  %s" % var["label"])
+                out.append("**%s**" % var["label"])
+                out.append("")
+                hdr = "  %-11s %8s %14s" % ("corner h mm", "elems", "peak MPa")
+                md = "| element size at corner (mm) | elements | peak near corner (MPa) |"
+                sep = "|---|---|---|"
+                if sharp:
+                    hdr += " %16s" % ("%g mm away MPa" % PROBE_MM)
+                    md += " %g mm from corner (MPa) |" % PROBE_MM
+                    sep += "---|"
+                print(hdr)
+                out += [md, sep]
+                for r in var["rows"]:
+                    line = "  %-11.4f %8d %14.2f" % (r["h"], r["n"], r["got"] / 1e6)
+                    mdl = "| %.4f | %d | %.2f |" % (r["h"], r["n"], r["got"] / 1e6)
+                    if sharp:
+                        line += " %16.2f" % (r["at_probe"] / 1e6)
+                        mdl += " %.2f |" % (r["at_probe"] / 1e6)
+                    print(line)
+                    out.append(mdl)
+                rr = var["rows"]
+                grow = 100.0 * (rr[-1]["got"] / rr[0]["got"] - 1.0)
+                last = 100.0 * (rr[-1]["got"] / rr[-2]["got"] - 1.0)
+                if sharp:
+                    pl = 100.0 * (rr[-1]["at_probe"] / rr[-2]["at_probe"] - 1.0)
+                    msg = ("corner peak rose %+.0f%% over the refinement and "
+                           "keeps rising (last step %+.1f%%; log-log slope "
+                           "%.2f against Williams' %.3f): a singularity. "
+                           "The reading %g mm away moved %+.2f%% on the last "
+                           "step: that one is a number."
+                           % (grow, last, singular_slope(rr), WILLIAMS_SLOPE,
+                              PROBE_MM, pl))
+                else:
+                    msg = ("peak moved %+.2f%% on the last step: converged, "
+                           "a real finite answer." % last)
+                print("  " + msg + "\n")
+                out += ["", msg, ""]
+            if not args.no_plots:
+                png = os.path.join(ROOT, "validation_%s.png" % n)
+                try:
+                    plot(case, png)
+                    out.append("![convergence](%s)" % os.path.basename(png))
+                    out.append("")
+                except Exception as ex:
+                    print("  (no plot: %s)" % ex)
             continue
 
         print("  closed form: " + case["want_label"])
@@ -587,6 +974,14 @@ def main():
     with open(dest, "w") as fh:
         fh.write("\n".join(out))
     print("\n  wrote %s" % os.path.relpath(dest, ROOT))
+    nrows = write_csv(results, args.csv)
+    print("  wrote %s (%d rows)" % (os.path.relpath(args.csv, ROOT), nrows))
+    if not args.no_plots:
+        try:
+            summary_figure(results, args.pdf)
+            print("  wrote %s" % os.path.relpath(args.pdf, ROOT))
+        except Exception as ex:
+            print("  (no summary figure: %s)" % ex)
     return 0
 
 
