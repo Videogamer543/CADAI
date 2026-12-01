@@ -695,15 +695,23 @@ def summary_figure(results, path):
       B  sharp-corner peak vs element size
       C  filleted peaks vs element size
       D  stress 1 mm from the sharp corner vs element size
+      E  (strip below) the website's 3D results for the four textbook parts
     Panels whose case was not run say so rather than vanishing."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axs = plt.subplots(2, 2, figsize=(8.5, 11.0), dpi=150)
-    (axA, axB), (axC, axD) = axs
-    fig.suptitle("CADAI 2D solver: convergence and validation", fontsize=13,
-                 y=0.985)
+    # CHANGED 2026-11-30: a third, short row under the 2 x 2 holds the
+    # website's own results for the four textbook parts (3D solid path), so
+    # the page shows both the 2D solver study and what a user of the app gets.
+    fig = plt.figure(figsize=(8.5, 11.0), dpi=150)
+    gs = fig.add_gridspec(3, 2, height_ratios=[1.0, 1.0, 0.66],
+                          hspace=0.42, wspace=0.30)
+    axA, axB = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
+    axC, axD = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
+    axT = fig.add_subplot(gs[2, :])
+    axs = np.array([[axA, axB], [axC, axD]])
+    fig.suptitle("CADAI: convergence and validation", fontsize=13, y=0.985)
 
     # A -- benchmark error, log-log. The primary reading of each case.
     labels = {"kirsch": "Kirsch: peak at hole rim",
@@ -795,6 +803,8 @@ def summary_figure(results, path):
             ax.xaxis.set_minor_formatter(NullFormatter())
     axA.yaxis.set_major_formatter(ScalarFormatter())
 
+    _website_table(axT)
+
     fig.text(0.5, 0.012,
              "2D plane stress, quadratic (P2) triangles, E = %.0f GPa, nu = %.2f, "
              "t = %.2f mm. Benchmarks: uniform meshes, x = mean edge.\n"
@@ -802,9 +812,65 @@ def summary_figure(results, path):
              "graded towards the corner, x = element size measured at the corner."
              % (E / 1e9, NU, THK_MM, BRACKET_A_MM, BRACKET_T_MM, BRACKET_P),
              ha="center", fontsize=7, color="#374151")
-    fig.tight_layout(rect=(0, 0.035, 1, 0.97))
+    fig.subplots_adjust(left=0.09, right=0.97, top=0.94, bottom=0.06)
     fig.savefig(path)
     plt.close(fig)
+
+
+def _website_table(ax):
+    """E -- the four textbook parts as the website solves them (3D solid,
+    STEP in), from data/samples/textbook_results.json, which
+    tools/validate3d.py writes and the app's Textbook answers tab shows.
+    Verified on the live site 2026-11-30: every value reproduced exactly."""
+    ax.axis("off")
+    ax.set_title("E  Website (3D solid, STEP in): the four textbook parts",
+                 fontsize=10, loc="left")
+    try:
+        from app import textbook
+        saved = textbook.load_results()
+    except Exception:
+        saved = {}
+    cases = saved.get("cases") or {}
+    if not cases:
+        ax.text(0.5, 0.5, "no saved 3D results -- run tools/validate3d.py",
+                ha="center", va="center", transform=ax.transAxes)
+        return
+    titles = {c["key"]: c["title"] for c in textbook.CASES}
+    rows = []
+    for key in ("kirsch", "cantilever", "curved", "lame"):
+        summ = cases.get(key)
+        if not summ:
+            continue
+        for i, r in enumerate(summ["rows"]):
+            rows.append([titles.get(key, key) if i == 0 else "", r["name"],
+                         "%.2f" % r["textbook_mpa"], "%.2f" % r["cadai_mpa"],
+                         "%+.2f%%" % r["error_pct"]])
+    tb = ax.table(cellText=rows,
+                  colLabels=["Part", "Reading", "Textbook (MPa)",
+                             "CADAI 3D (MPa)", "Difference"],
+                  colWidths=[0.27, 0.36, 0.12, 0.13, 0.12],
+                  cellLoc="left", colLoc="left", loc="upper center",
+                  bbox=[0.0, 0.22, 1.0, 0.76])
+    tb.auto_set_font_size(False)
+    tb.set_fontsize(7)
+    for (r, c), cell in tb.get_celld().items():
+        cell.set_edgecolor("#d1d5db")
+        cell.set_linewidth(0.5)
+        if r == 0:
+            cell.set_facecolor("#f3f4f6")
+            cell.set_text_props(weight="bold")
+        if c >= 2:
+            cell.set_text_props(ha="right")
+            cell._loc = "right"
+    ax.text(0.0, 0.0,
+            "Mean |difference| %.2f%%, worst %.2f%% (solved %s). These are the "
+            "parts in the app's sample list and its Textbook answers tab; "
+            "sizes differ from the 2D study above, so the numbers are not "
+            "meant to be equal." % (saved.get("mean_abs_error_pct", 0),
+                                    saved.get("worst_abs_error_pct", 0),
+                                    saved.get("generated", "?")),
+            transform=ax.transAxes, fontsize=7, color="#374151", va="bottom",
+            wrap=True)
 
 
 def main():
