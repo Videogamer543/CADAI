@@ -690,36 +690,39 @@ def write_csv(results, path):
 
 
 def summary_figure(results, path):
-    """One page, 2 x 2:
+    """One page, 2 x 2 plus a strip:
       A  |error| vs element size, the four benchmarks, log-log
-      B  sharp-corner peak vs element size
-      C  filleted peaks vs element size
+      B  sharp-corner peak stress vs element size
+      C  filleted peak stress vs element size
       D  stress 1 mm from the sharp corner vs element size
-      E  (strip below) the website's 3D results for the four textbook parts
-    Panels whose case was not run say so rather than vanishing."""
+      E  the website's 3D results for its four textbook parts
+    Panels whose case was not run say so rather than vanishing.
+    CHANGED 2026-11-30: shorter wording and larger text, so the page reads
+    on its own without the report beside it."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import FixedLocator, NullFormatter, ScalarFormatter
 
-    # CHANGED 2026-11-30: a third, short row under the 2 x 2 holds the
-    # website's own results for the four textbook parts (3D solid path), so
-    # the page shows both the 2D solver study and what a user of the app gets.
+    plt.rcParams.update({"font.size": 10.5, "axes.titlesize": 11.5,
+                         "axes.labelsize": 10.5, "xtick.labelsize": 9.5,
+                         "ytick.labelsize": 9.5, "legend.fontsize": 9})
     fig = plt.figure(figsize=(8.5, 11.0), dpi=150)
-    gs = fig.add_gridspec(3, 2, height_ratios=[1.0, 1.0, 0.66],
-                          hspace=0.42, wspace=0.30)
+    gs = fig.add_gridspec(3, 2, height_ratios=[1.0, 1.0, 0.78],
+                          hspace=0.48, wspace=0.32)
     axA, axB = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
     axC, axD = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
     axT = fig.add_subplot(gs[2, :])
     axs = np.array([[axA, axB], [axC, axD]])
-    fig.suptitle("CADAI: convergence and validation", fontsize=13, y=0.985)
+    fig.suptitle("CADAI: accuracy and mesh convergence", fontsize=15,
+                 y=0.985, weight="bold")
 
     # A -- benchmark error, log-log. The primary reading of each case.
-    labels = {"kirsch": "Kirsch: peak at hole rim",
-              "cantilever": "Cantilever: Mc/I at 45% of span",
-              "curved": "Curved beam: inner fibre",
-              "lame": "Lamé: bore (r = 26 mm)"}
+    labels = {"kirsch": "Hole in a plate", "cantilever": "Cantilever",
+              "curved": "Curved beam", "lame": "Thick pipe"}
     marks = {"kirsch": "o", "cantilever": "s", "curved": "^", "lame": "D"}
-    hs_all = []
+    any_bench = False
+    worst_a = 0.0
     for key in BENCHMARKS:
         case = results.get(key)
         if not case:
@@ -727,75 +730,64 @@ def summary_figure(results, path):
         h = np.array([r["h"] for r in case["rows"]])
         e = np.array([abs(100.0 * (r["got"] - r.get("want", case["want"]))
                           / r.get("want", case["want"])) for r in case["rows"]])
-        # An exact hit (|error| < 0.01%) is drawn on the 0.01% floor so it
-        # stays on a log axis; the floor is labelled on the plot.
-        e = np.maximum(e, 0.01)
-        axA.loglog(h, e, marker=marks[key], label=labels[key])
-        hs_all += list(h)
-    if hs_all:
-        # No slope guide: every benchmark is already within about 1% at the
-        # coarsest mesh, so these curves show the floor of the reading, not
-        # an asymptotic rate -- a guide line would invite the wrong reading.
+        # An exact hit (|error| < 0.01%) sits on the 0.01% floor so it
+        # stays on a log axis.
+        axA.loglog(h, np.maximum(e, 0.01), marker=marks[key], label=labels[key])
+        worst_a = max(worst_a, float(e.max()))
+        any_bench = True
+    if any_bench:
+        # No slope guide: every case is already within about 1% at the
+        # coarsest mesh, so these curves show the floor of the reading.
         axA.set_ylim(0.007, 20)
-        axA.axhline(0.01, color="#9ca3af", lw=0.8, ls=":")
-        axA.text(0.98, 0.012, "<= 0.01%", transform=axA.get_yaxis_transform(),
-                 ha="right", va="bottom", fontsize=7, color="#6b7280")
         axA.invert_xaxis()
-        axA.legend(fontsize=7, loc="upper right")
+        axA.legend(loc="upper right")
+        axA.text(0.03, 0.04, "All within %.1f%%" % (math.ceil(worst_a * 10) / 10),
+                 transform=axA.transAxes, fontsize=9.5)
     else:
-        axA.text(0.5, 0.5, "benchmarks not run", ha="center",
-                 transform=axA.transAxes)
-    axA.set_xlabel("element size, mean edge (mm)")
-    axA.set_ylabel("|error| vs closed form (%)")
-    axA.set_title("A  Benchmark error vs element size", fontsize=10,
-                  loc="left")
+        axA.text(0.5, 0.5, "not run", ha="center", transform=axA.transAxes)
+    axA.set_xlabel("element size (mm)")
+    axA.set_ylabel("error vs textbook (%)")
+    axA.set_title("A  Textbook cases (2D)", loc="left")
     axA.grid(alpha=.3, which="both")
 
     br = results.get("lbracket")
-    for ax, title in ((axB, "B  Sharp corner: peak stress"),
-                      (axC, "C  Filleted corner: peak stress"),
-                      (axD, "D  Sharp corner: stress %g mm away" % PROBE_MM)):
-        ax.set_title(title, fontsize=10, loc="left")
+    for ax, title in ((axB, "B  Sharp corner: peak"),
+                      (axC, "C  Rounded corner: peak"),
+                      (axD, "D  Sharp corner, 1 mm away")):
+        ax.set_title(title, loc="left")
         ax.set_xscale("log")
         ax.set_xlabel("element size at the corner (mm)")
-        ax.set_ylabel("von Mises (MPa)")
+        ax.set_ylabel("stress (MPa)")
         ax.grid(alpha=.3, which="both")
         if not br:
-            ax.text(0.5, 0.5, "L-bracket not run", ha="center",
-                    transform=ax.transAxes)
+            ax.text(0.5, 0.5, "not run", ha="center", transform=ax.transAxes)
     if br:
         sharp = br["variants"][0]["rows"]
         h = [r["h"] for r in sharp]
         pk = [r["got"] / 1e6 for r in sharp]
         axB.plot(h, pk, "o-", color="#dc2626")
-        axB.annotate("+%.0f%% from coarsest to finest: no limit.\n"
-                     "log-log slope %.2f (finest 3 levels);\n"
-                     "Williams singularity theory: %.3f"
-                     % (100 * (pk[-1] / pk[0] - 1), singular_slope(sharp),
-                        WILLIAMS_SLOPE),
-                     xy=(h[-1], pk[-1]), xytext=(0.04, 0.74),
-                     textcoords="axes fraction", fontsize=8)
+        axB.text(0.04, 0.95,
+                 "Never settles: a sharp corner\nhas no true peak (+%.0f%%).\n"
+                 "Rise rate %.2f vs theory %.2f"
+                 % (100 * (pk[-1] / pk[0] - 1), singular_slope(sharp),
+                    WILLIAMS_SLOPE),
+                 transform=axB.transAxes, va="top", fontsize=9.5)
         for var, col in zip(br["variants"][1:], ("#2563eb", "#059669")):
             hv = [r["h"] for r in var["rows"]]
             pv = [r["got"] / 1e6 for r in var["rows"]]
-            ch = 100.0 * (pv[-1] / pv[-2] - 1.0)
             axC.plot(hv, pv, "o-", color=col,
-                     label="%s: %.1f MPa (last step %+.2f%%)"
-                     % (var["label"], pv[-1], ch))
-        axC.legend(fontsize=7, loc="center right")
+                     label="%s: settles at %.0f MPa" % (var["label"], pv[-1]))
+        axC.legend(loc="center right")
         d = [r["at_probe"] / 1e6 for r in sharp]
         axD.plot(h, d, "s-", color="#6b7280")
-        axD.annotate("finest %.1f MPa, last step %+.2f%%"
-                     % (d[-1], 100.0 * (d[-1] / d[-2] - 1.0)),
-                     xy=(h[-1], d[-1]), xytext=(0.04, 0.85),
-                     textcoords="axes fraction", fontsize=8)
+        axD.text(0.40, 0.45, "Settles at %.1f MPa" % d[-1],
+                 transform=axD.transAxes, fontsize=9.5)
         for ax in (axB, axC, axD):
             ax.invert_xaxis()
     # Plain numbers on the log axes rather than powers of ten.
-    from matplotlib.ticker import FixedLocator, NullFormatter, ScalarFormatter
     for ax in axs.ravel():
         lo, hi = sorted(ax.get_xlim())
-        ticks = [t for t in (0.02, 0.03, 0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, 3, 5)
+        ticks = [t for t in (0.03, 0.1, 0.3, 1, 2, 3)
                  if lo <= t <= hi]
         if ticks:
             ax.xaxis.set_major_locator(FixedLocator(ticks))
@@ -806,13 +798,10 @@ def summary_figure(results, path):
     _website_table(axT)
 
     fig.text(0.5, 0.012,
-             "2D plane stress, quadratic (P2) triangles, E = %.0f GPa, nu = %.2f, "
-             "t = %.2f mm. Benchmarks: uniform meshes, x = mean edge.\n"
-             "L-bracket (%g mm arms, %g mm wide, %g N on the free arm): meshes "
-             "graded towards the corner, x = element size measured at the corner."
-             % (E / 1e9, NU, THK_MM, BRACKET_A_MM, BRACKET_T_MM, BRACKET_P),
-             ha="center", fontsize=7, color="#374151")
-    fig.subplots_adjust(left=0.09, right=0.97, top=0.94, bottom=0.06)
+             "Panels A–D: 2D solver, aluminium plate 6.35 mm thick. "
+             "B–D: L-bracket, mesh made finer and finer at the corner.",
+             ha="center", fontsize=9, color="#374151")
+    fig.subplots_adjust(left=0.09, right=0.97, top=0.935, bottom=0.05)
     fig.savefig(path)
     plt.close(fig)
 
@@ -823,8 +812,7 @@ def _website_table(ax):
     tools/validate3d.py writes and the app's Textbook answers tab shows.
     Verified on the live site 2026-11-30: every value reproduced exactly."""
     ax.axis("off")
-    ax.set_title("E  Website (3D solid, STEP in): the four textbook parts",
-                 fontsize=10, loc="left")
+    ax.set_title("E  The website's own textbook parts (3D)", loc="left")
     try:
         from app import textbook
         saved = textbook.load_results()
@@ -835,24 +823,34 @@ def _website_table(ax):
         ax.text(0.5, 0.5, "no saved 3D results -- run tools/validate3d.py",
                 ha="center", va="center", transform=ax.transAxes)
         return
-    titles = {c["key"]: c["title"] for c in textbook.CASES}
+    short = {"kirsch": "Hole in a plate", "cantilever": "Cantilever",
+             "curved": "Curved beam", "lame": "Thick pipe"}
+    where = {"Peak at the edge of the hole": "edge of hole",
+             "Inner edge, halfway round": "inner edge",
+             "Outer edge, halfway round": "outer edge",
+             "Bore wall (von Mises)": "inner wall",
+             "Outside wall (von Mises)": "outer wall"}
     rows = []
     for key in ("kirsch", "cantilever", "curved", "lame"):
         summ = cases.get(key)
         if not summ:
             continue
         for i, r in enumerate(summ["rows"]):
-            rows.append([titles.get(key, key) if i == 0 else "", r["name"],
+            name = r["name"]
+            if name.startswith("Top/bottom surface at "):
+                name = name.replace("Top/bottom surface at ", "")
+            rows.append([short.get(key, key) if i == 0 else "",
+                         where.get(name, name),
                          "%.2f" % r["textbook_mpa"], "%.2f" % r["cadai_mpa"],
                          "%+.2f%%" % r["error_pct"]])
     tb = ax.table(cellText=rows,
-                  colLabels=["Part", "Reading", "Textbook (MPa)",
-                             "CADAI 3D (MPa)", "Difference"],
-                  colWidths=[0.27, 0.36, 0.12, 0.13, 0.12],
+                  colLabels=["Part", "Where", "Textbook (MPa)",
+                             "CADAI (MPa)", "Difference"],
+                  colWidths=[0.22, 0.24, 0.19, 0.18, 0.17],
                   cellLoc="left", colLoc="left", loc="upper center",
-                  bbox=[0.0, 0.22, 1.0, 0.76])
+                  bbox=[0.0, 0.16, 1.0, 0.82])
     tb.auto_set_font_size(False)
-    tb.set_fontsize(7)
+    tb.set_fontsize(9)
     for (r, c), cell in tb.get_celld().items():
         cell.set_edgecolor("#d1d5db")
         cell.set_linewidth(0.5)
@@ -862,15 +860,13 @@ def _website_table(ax):
         if c >= 2:
             cell.set_text_props(ha="right")
             cell._loc = "right"
-    ax.text(0.0, 0.0,
-            "Mean |difference| %.2f%%, worst %.2f%% (solved %s). These are the "
-            "parts in the app's sample list and its Textbook answers tab; "
-            "sizes differ from the 2D study above, so the numbers are not "
-            "meant to be equal." % (saved.get("mean_abs_error_pct", 0),
-                                    saved.get("worst_abs_error_pct", 0),
-                                    saved.get("generated", "?")),
-            transform=ax.transAxes, fontsize=7, color="#374151", va="bottom",
-            wrap=True)
+    ax.text(0.0, 0.02,
+            "Average difference %.2f%%, worst %.2f%%. Same textbook formulas "
+            "as panel A, on different part sizes."
+            % (saved.get("mean_abs_error_pct", 0),
+               saved.get("worst_abs_error_pct", 0)),
+            transform=ax.transAxes, fontsize=9.5, color="#111827",
+            va="bottom")
 
 
 def main():
