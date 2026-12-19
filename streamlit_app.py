@@ -223,6 +223,36 @@ def _surface_stats(v, f, vm, excl, allow):
                      "w": np.round(hist, 6).tolist()}}
 
 
+
+# ADDED 2026-12-19 (reviewer feedback): colour scale locked to the allowable.
+# The solver normalises each result to a percentile of its OWN field and then
+# stretches contrast, so red only ever meant "the hottest part of this
+# result" -- a 1 N load painted the part as red as a 1000 N one. Locked, the
+# scale runs 0 MPa (green) to the material's allowable (red), the same for
+# every run, so the colour changes with the load and red means "at or past
+# the allowable". Display only: res["vnorm"] / res["von_mises_norm"] are left
+# alone because the pocketing engine ranks material by them.
+SCALE_ALLOW = "Locked to allowable"
+SCALE_AUTO = "Auto (this result)"
+
+
+def _display_scale(res):
+    """(colour value 0-1 per vertex/node, legend ramp in Pa as shown, gamma)."""
+    kt = analysis.MODE_KT.get(res.get("mode"), 1.0)
+    auto_vn = res.get("vnorm") if res.get("is_3d") else res.get("von_mises_norm")
+    auto_kt = kt if res.get("is_3d") else 1.0       # as the maps did before
+    auto = (auto_vn, [x * auto_kt for x in (res.get("ramp_vm") or [])],
+            res.get("disp_gamma", 1.0))
+    allow = float(res.get("allowable_pa") or 0)
+    if st.session_state.get("color_scale", SCALE_ALLOW) != SCALE_ALLOW or allow <= 0:
+        return auto
+    vm = res.get("vvm") if res.get("is_3d") else res.get("von_mises")
+    if not vm:
+        return auto
+    vn = np.clip(np.asarray(vm, float) * kt / allow, 0.0, 1.0)
+    return (np.round(vn, 4).tolist(),
+            [allow * x for x in (0, .25, .5, .75, 1.)], 1.0)
+
 def _res_payload(res):
     """The solved surface, in the shape components/viewer3d.js paints."""
     kt = analysis3d.MODE_KT.get(res.get("mode"), 1.0) if hasattr(analysis3d, "MODE_KT") else 1.0
@@ -231,6 +261,7 @@ def _res_payload(res):
     vvm = np.asarray(res.get("vvm") or [0.0] * len(v), float) * kt / 1e6
     excl = np.asarray(res.get("vexcl") or [0] * len(v), int).astype(bool)
     allow = (res.get("allowable_pa") or 0) / 1e6
+    vn_disp, ramp_disp, gamma_disp = _display_scale(res)
     callouts = []
     for c in res.get("callouts") or []:
         c = dict(c)
@@ -240,11 +271,11 @@ def _res_payload(res):
     return {
         "rid": res.get("_rid"),
         "v": np.round(v, 3).ravel().tolist(), "t": f.ravel().tolist(),
-        "vn": res["vnorm"], "vvm": np.round(vvm, 3).tolist(),
+        "vn": vn_disp, "vvm": np.round(vvm, 3).tolist(),
         "vexcl": excl.astype(int).tolist(), "callouts": callouts,
-        "ramp": [x * kt / 1e6 for x in (res.get("ramp_vm") or [])],
+        "ramp": [x / 1e6 for x in ramp_disp],
         "peak": (res.get("peak_vm") or 0) / 1e6, "allow": allow,
-        "sf": res.get("safety_factor"), "kt": kt, "gamma": res.get("disp_gamma", 1.0),
+        "sf": res.get("safety_factor"), "kt": kt, "gamma": gamma_disp,
         "stats": _surface_stats(v, f, vvm, excl, allow),
         "info": {"n_elems": res.get("n_elems"), "element": res.get("element"),
                  "material": res.get("material")},
@@ -885,7 +916,17 @@ with tab_fea:
                 except Exception:
                     pass
 
-            ramp = res.get("ramp_vm") or []
+            if res.get("allowable_pa"):
+                st.radio(
+                    "Colour scale", [SCALE_ALLOW, SCALE_AUTO], key="color_scale",
+                    horizontal=True,
+                    help="Locked: green is 0 MPa and red is the material's "
+                         "allowable, the same scale every run, so a light load "
+                         "stays green and red means at or past the allowable. "
+                         "Auto: red is the hottest part of this result, "
+                         "whatever the load - useful for seeing where the "
+                         "stress goes, not how much of it there is.")
+            vn_disp, ramp, _g = _display_scale(res)
             if res.get("is_3d") and is_step:
                 st.caption("The stress map is painted on the model above — drag "
                            "to rotate, click the part to read the stress at a "
@@ -909,7 +950,7 @@ with tab_fea:
                     f = _outward(v, _orient_faces(f))
                 except Exception:
                     pass
-                vn = np.asarray(res["vnorm"], float)
+                vn = np.asarray(vn_disp, float)
                 tickvals = [0, .25, .5, .75, 1] if len(ramp) == 5 else None
                 ticktext = ([f"{x / 1e6:.0f}" for x in ramp[:-1]] + [f"{ramp[-1] / 1e6:.0f}+"]) if tickvals else None
                 fig3 = go.Figure(go.Mesh3d(
@@ -941,7 +982,7 @@ with tab_fea:
                 import matplotlib.tri as mtri
                 nodes = np.asarray(res["nodes"], float)
                 tris = np.asarray(res["tris"], int)
-                vn = np.asarray(res["von_mises_norm"], float)
+                vn = np.asarray(vn_disp, float)
                 W, H = res["image_size"]
                 figm, ax = plt.subplots(figsize=(10, 10 * H / max(W, 1) + 0.6), dpi=130)
                 # CHANGED 2026-11-29: dark figure to match the app
