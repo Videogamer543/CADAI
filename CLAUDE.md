@@ -45,6 +45,11 @@ before relying on it.
 - Run `python tools/validate3d.py` after touching `fem3d.py`, meshing or
   stress recovery. Last baseline (2026-11-29): mean 0.58%, worst 1.86%.
   Report which path and which cases — never an unqualified "±1%".
+  The mesh (and so the last digit) can differ between environments: a Linux
+  container on 2026-12-19 got mean 0.59%, worst 1.86% with the same code.
+  The results file records OS, Python and package versions under
+  `environment`; compare like with like, and don't commit results from an
+  environment other than the one the baseline came from.
 - Run `python tools/validate.py` after touching `fem.py`.
 - Streamlit: test headless with `streamlit.testing.v1.AppTest` where possible;
   viewer mouse interaction needs a real browser.

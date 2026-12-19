@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import platform
 import sys
 
 import numpy as np
@@ -31,6 +32,26 @@ if ROOT not in sys.path:
 from app import textbook                                      # noqa: E402
 
 
+# ADDED 2026-12-19: record where the results were made. The same code and STEP
+# files gave a slightly different tet mesh in another environment (mean 0.58%
+# vs 0.59%); gmsh 4.13-5.0 all mesh identically, so the cause is elsewhere in
+# the environment. Two result files can only be compared if each says what
+# produced it. Version lookups never stop the validation.
+_PACKAGES = ("gmsh", "numpy", "scipy", "scikit-fem", "pyamg", "pypardiso")
+
+
+def environment():
+    from importlib import metadata
+    env = {"os": platform.platform(), "machine": platform.machine(),
+           "python": platform.python_version(), "packages": {}}
+    for name in _PACKAGES:
+        try:
+            env["packages"][name] = metadata.version(name)
+        except Exception:
+            env["packages"][name] = None          # not installed
+    return env
+
+
 def main():
     missing = [c["file"] for c in textbook.CASES
                if not os.path.exists(os.path.join(textbook.SAMPLES_DIR,
@@ -39,7 +60,8 @@ def main():
         sys.exit("missing " + ", ".join(missing)
                  + " -- run python tools/make_textbook_parts.py first")
 
-    out = {"generated": _dt.date.today().isoformat(), "cases": {}}
+    out = {"generated": _dt.date.today().isoformat(),
+           "environment": environment(), "cases": {}}
     errs = []
     print("%-36s %10s %10s %8s" % ("reading", "CADAI MPa", "textbook",
                                    "error"))
@@ -60,6 +82,9 @@ def main():
         json.dump(out, fh, indent=1)
     print(f"\nmean |error| {out['mean_abs_error_pct']:.2f}%, "
           f"worst {out['worst_abs_error_pct']:.2f}%")
+    env = out["environment"]
+    print(f"environment: {env['os']}, Python {env['python']}, " + ", ".join(
+        f"{k} {v}" for k, v in env["packages"].items() if v))
     print(f"wrote {os.path.relpath(textbook.RESULTS_PATH, ROOT)}")
 
 
