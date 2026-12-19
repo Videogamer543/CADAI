@@ -236,6 +236,30 @@ SCALE_ALLOW = "Locked to allowable"
 SCALE_AUTO = "Auto (this result)"
 
 
+def _scale_locked(res):
+    """True when the map is painted on the locked 0-to-allowable scale."""
+    vm = res.get("vvm") if res.get("is_3d") else res.get("von_mises")
+    return (st.session_state.get("color_scale", SCALE_ALLOW) == SCALE_ALLOW
+            and float(res.get("allowable_pa") or 0) > 0 and bool(vm))
+
+
+# ADDED 2026-12-19: hot-spot marker colours on the locked scale. The callouts'
+# own "band" comes from fem._band() on the solver's normalised field, i.e.
+# relative to this result's peak, so on a part at 4% of its allowable the
+# hottest spot still came out "critical" -- a red marker on an all-green part.
+# On the locked scale a marker takes the band of the last legend stop its
+# stress has reached, so it agrees with the paint and the legend (red = at or
+# past the allowable). Display only: res["callouts"] keeps the solver's band.
+LOCKED_BANDS = ((1.0, "critical"), (0.75, "high"), (0.5, "caution"))
+
+
+def _locked_band(frac):
+    for cut, name in LOCKED_BANDS:
+        if frac >= cut:
+            return name
+    return "low"
+
+
 def _display_scale(res):
     """(colour value 0-1 per vertex/node, legend ramp in Pa as shown, gamma)."""
     kt = analysis.MODE_KT.get(res.get("mode"), 1.0)
@@ -243,12 +267,10 @@ def _display_scale(res):
     auto_kt = kt if res.get("is_3d") else 1.0       # as the maps did before
     auto = (auto_vn, [x * auto_kt for x in (res.get("ramp_vm") or [])],
             res.get("disp_gamma", 1.0))
-    allow = float(res.get("allowable_pa") or 0)
-    if st.session_state.get("color_scale", SCALE_ALLOW) != SCALE_ALLOW or allow <= 0:
+    if not _scale_locked(res):
         return auto
+    allow = float(res["allowable_pa"])
     vm = res.get("vvm") if res.get("is_3d") else res.get("von_mises")
-    if not vm:
-        return auto
     vn = np.clip(np.asarray(vm, float) * kt / allow, 0.0, 1.0)
     return (np.round(vn, 4).tolist(),
             [allow * x for x in (0, .25, .5, .75, 1.)], 1.0)
@@ -263,13 +285,19 @@ def _res_payload(res):
     allow = (res.get("allowable_pa") or 0) / 1e6
     vn_disp, ramp_disp, gamma_disp = _display_scale(res)
     callouts = []
+    locked = _scale_locked(res)
     for c in res.get("callouts") or []:
         c = dict(c)
         if c.get("vm") is not None:
             c["vm"] = float(c["vm"]) * kt / 1e6
+            if locked:
+                c["band"] = _locked_band(c["vm"] / allow)
         callouts.append(c)
     return {
-        "rid": res.get("_rid"),
+        # CHANGED 2026-12-19: the scale is part of the id. The viewer reloads a
+        # result only when rid changes, so without it switching Locked/Auto
+        # left the old paint, legend and markers on screen until re-analysis.
+        "rid": f"{res.get('_rid')}|{'locked' if _scale_locked(res) else 'auto'}",
         "v": np.round(v, 3).ravel().tolist(), "t": f.ravel().tolist(),
         "vn": vn_disp, "vvm": np.round(vvm, 3).tolist(),
         "vexcl": excl.astype(int).tolist(), "callouts": callouts,
