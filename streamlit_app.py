@@ -102,7 +102,9 @@ POCKET_DENSITY = {"normal": "Normal", "aggressive": "Aggressive",
 RAMP = [(0.0, (0, 200, 70)), (0.25, (120, 210, 0)), (0.5, (234, 179, 8)),
         (0.75, (249, 115, 22)), (1.0, (255, 0, 0))]
 PLOTLY_SCALE = [[t, f"rgb{c}"] for t, c in RAMP]
-ROLE_COLOR = {"fixed": "#2563eb", "load": "#dc2626"}
+# CHANGED 2026-12-19: the same pair as the 3D viewer (COL in viewer3d.js),
+# so a support is light blue and a load amber everywhere; red is stress only.
+ROLE_COLOR = {"fixed": "#7dd3fc", "load": "#ffd166"}
 ROLE_NAME = {"fixed": "Fixed support", "load": "Load"}
 SAMPLES = {
     "Plate with a hole (image)": "plate_with_hole.png",
@@ -121,14 +123,20 @@ for _c in textbook.CASES:
 st.markdown("""
 <style>
   .block-container {padding-top: 1.6rem; max-width: 1400px;}
-  /* CHANGED 2026-11-29: title a little bigger; colours for dark mode */
-  .cadai-hero h1 {font-size: 2.6rem; margin-bottom: 0; letter-spacing: .01em;}
-  .cadai-hero p {color: #9ca3af; margin-top: .2rem; font-size: 1.02rem;}
+  /* CHANGED 2026-12-19: heading size and font come from the theme
+     (.streamlit/config.toml); the lede keeps a readable line length. */
+  .cadai-hero h1 {margin-bottom: 0; padding-bottom: .1rem;}
+  .cadai-hero p {color: #9ca3af; margin-top: .2rem; font-size: 1.05rem;
+                 max-width: 68ch; line-height: 1.5;}
   div[data-testid="stMetricValue"] {font-size: 1.55rem;}
+  /* ADDED 2026-12-19: the theme's accent is light ink, and Streamlit keeps
+     primary-button text white whatever the accent -- unreadable without this. */
+  button[data-testid="stBaseButton-primary"],
+  button[data-testid="stBaseButton-primary"] p {color: #0b0f17 !important; font-weight: 600;}
   .pill {display:inline-block; padding:2px 10px; border-radius:999px;
          font-size:.82rem; font-weight:600; margin-right:6px;}
-  .pill-fixed {background:rgba(37,99,235,.20); color:#93c5fd;}
-  .pill-load {background:rgba(220,38,38,.20); color:#fca5a5;}
+  .pill-fixed {background:rgba(125,211,252,.12); color:#7dd3fc;}
+  .pill-load {background:rgba(255,209,102,.12); color:#ffd166;}
   .verdict-ok {color:#4ade80; font-weight:700;}
   .verdict-warn {color:#fbbf24; font-weight:700;}
   .verdict-bad {color:#f87171; font-weight:700;}
@@ -234,6 +242,23 @@ def _surface_stats(v, f, vm, excl, allow):
 # alone because the pocketing engine ranks material by them.
 SCALE_ALLOW = "Locked to allowable"
 SCALE_AUTO = "Auto (this result)"
+# ADDED 2026-12-19: the radio sits next to the map it changes -- above the 3D
+# viewer for a STEP result, above the map in Results otherwise. One per run:
+# two widgets with the same key would raise.
+_SCALE_SHOWN = [False]
+
+
+def _scale_radio():
+    _SCALE_SHOWN[0] = True
+    st.radio(
+        "Colour scale", [SCALE_ALLOW, SCALE_AUTO], key="color_scale",
+        horizontal=True,
+        help="Locked: green is 0 MPa and red is the material's "
+             "allowable, the same scale every run, so a light load "
+             "stays green and red means at or past the allowable. "
+             "Auto: red is the hottest part of this result, "
+             "whatever the load - useful for seeing where the "
+             "stress goes, not how much of it there is.")
 
 
 def _scale_locked(res):
@@ -387,7 +412,7 @@ st.markdown(
     '<div class="cadai-hero"><h1>CADAI</h1>'
     "<p>Free finite-element stress analysis in your browser. Upload a STEP "
     "file or a picture of a flat part, mark where it's held and where it's "
-    "pushed, and see where it's weakest.</p></div>",
+    "loaded, and see where it's weakest.</p></div>",
     unsafe_allow_html=True)
 
 tab_fea, tab_book, tab_chat, tab_about = st.tabs(
@@ -399,13 +424,18 @@ tab_fea, tab_book, tab_chat, tab_about = st.tabs(
 # CADAIGPT
 # ===========================================================================
 with tab_chat:
-    st.subheader("CADAIGPT — engineering & FRC assistant")
-    st.caption("Answers from a cited engineering knowledge base (plus the web "
-               "and The Blue Alliance when configured).")
+    st.subheader("CADAIGPT")
+    st.caption("Engineering and FRC questions, answered from a cited "
+               "knowledge base (plus the web and The Blue Alliance when "
+               "configured).")
     if not os.environ.get("GROQ_API_KEY"):
-        st.warning("The assistant isn't configured: add `GROQ_API_KEY` to this "
-                   "app's secrets (free at console.groq.com/keys). "
-                   "`TAVILY_API_KEY` is optional and adds live web sources.")
+        # CHANGED 2026-12-19: a visitor is told what works; the set-up detail
+        # is for whoever runs the site, so it is the smaller line.
+        st.info("The assistant is switched off on this site. The stress "
+                "analysis and textbook answers work as normal.")
+        st.caption("To switch it on, add `GROQ_API_KEY` to the app's secrets "
+                   "(free at console.groq.com/keys). `TAVILY_API_KEY` is "
+                   "optional and adds live web sources.")
     history = st.session_state.setdefault("chat", [])
     for m in history:
         with st.chat_message(m["role"]):
@@ -502,8 +532,12 @@ with tab_book:
                     [{"Reading": r["name"],
                       "Textbook (MPa)": round(r["textbook_mpa"], 2),
                       "CADAI (MPa)": round(r["cadai_mpa"], 2),
-                      "Difference": f"{r['error_pct']:+.2f}%"}
+                      "Difference": round(r["error_pct"], 2)}
                      for r in summ["rows"]],
+                    column_config={
+                        "Textbook (MPa)": st.column_config.NumberColumn(format="%.2f"),
+                        "CADAI (MPa)": st.column_config.NumberColumn(format="%.2f"),
+                        "Difference": st.column_config.NumberColumn(format="%+.2f%%")},
                     hide_index=True, width="stretch")
                 st.caption(
                     f"Read as: {case['where']}. "
@@ -697,7 +731,7 @@ with tab_fea:
         picks = st.session_state.setdefault(pk, [])
         nonce = st.session_state.get("pick_nonce", 0)
 
-        st.subheader("3 · Where is it held, and where is it pushed?")
+        st.subheader("3 · Supports and loads")
         if not is_step:
             st.caption("Optional. With nothing marked, the load case decides "
                        "(e.g. cantilever = one end fixed, load at the other). "
@@ -766,6 +800,8 @@ with tab_fea:
             show_res = bool(res_now and res_now.get("is_3d")
                             and res_now.get("_fid") == file_id and res_now.get("verts"))
             saved = st.session_state.get(pk + "_full") or []
+            if show_res and res_now.get("allowable_pa"):
+                _scale_radio()
             out = VIEWER3D(
                 key=f"v3_{file_id}",
                 data={"fid": file_id, "tess": tess_pl, "saved": saved,
@@ -929,13 +965,17 @@ with tab_fea:
             if tb_res is not None and res.get("is_3d"):
                 try:
                     got = tb_res["read"](res)
-                    st.markdown(f"**Textbook check — {tb_res['title']}** "
+                    st.markdown(f"**Textbook check: {tb_res['title']}** "
                                 f"({tb_res['who']})")
                     st.dataframe(
                         [{"Reading": n, "Textbook (MPa)": round(ref, 2),
                           "CADAI (MPa)": round(v, 2),
-                          "Difference": f"{100 * (v / ref - 1):+.2f}%"}
+                          "Difference": round(100 * (v / ref - 1), 2)}
                          for (n, ref), v in zip(tb_res["readings"], got)],
+                        column_config={
+                            "Textbook (MPa)": st.column_config.NumberColumn(format="%.2f"),
+                            "CADAI (MPa)": st.column_config.NumberColumn(format="%.2f"),
+                            "Difference": st.column_config.NumberColumn(format="%+.2f%%")},
                         hide_index=True, width="stretch")
                     st.caption("Matches the textbook only with the supports "
                                "and loads it came with and the "
@@ -944,16 +984,8 @@ with tab_fea:
                 except Exception:
                     pass
 
-            if res.get("allowable_pa"):
-                st.radio(
-                    "Colour scale", [SCALE_ALLOW, SCALE_AUTO], key="color_scale",
-                    horizontal=True,
-                    help="Locked: green is 0 MPa and red is the material's "
-                         "allowable, the same scale every run, so a light load "
-                         "stays green and red means at or past the allowable. "
-                         "Auto: red is the hottest part of this result, "
-                         "whatever the load - useful for seeing where the "
-                         "stress goes, not how much of it there is.")
+            if res.get("allowable_pa") and not _SCALE_SHOWN[0]:
+                _scale_radio()
             vn_disp, ramp, _g = _display_scale(res)
             if res.get("is_3d") and is_step:
                 st.caption("The stress map is painted on the model above — drag "
@@ -1045,8 +1077,8 @@ with tab_fea:
                 cb.outline.set_edgecolor("#374151")
                 st.pyplot(figm, width="stretch")
                 plt.close(figm)
-                st.caption("Blue dots: supports used · red dots: loads used · "
-                           "black rings: highest-stress spots"
+                st.caption("Blue dots: supports used · amber dots: loads used · "
+                           "white rings: highest-stress spots"
                            + (" · dashed: pockets to cut" if res.get("pocket_outlines") else ""))
 
             # ---- detail ----

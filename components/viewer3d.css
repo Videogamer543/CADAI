@@ -6,16 +6,18 @@
    measuring scale: each number sits on its tick. The ramp stops below MUST
    match stressColor() in viewer3d.js -- the legend is the key to the map.
    Ground and panel colours match .streamlit/config.toml so the viewer sits
-   in the page without a box. No web font: Streamlit mounts components in a
-   shadow root, where Chrome ignores @font-face. */
+   in the page without a box. Font: Barlow, loaded for the whole page by the
+   theme (.streamlit/config.toml). A shadow root ignores @font-face declared
+   inside it but can use a font the page has loaded, so it is named here, not
+   declared; the system sans is the fallback. */
 .cv3-root{
   --ground:#0b0f17; --panel:#111827; --rule:#1c2533; --rule-2:#2a3547;
   --ink:#e5e7eb; --muted:#8b98ab; --faint:#5f6b7d;
   --support:#7dd3fc; --load:#ffd166;
-  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  font-family:Barlow,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
   font-variant-numeric:tabular-nums;
   color:var(--ink);background:var(--ground);border:1px solid var(--rule);border-radius:8px;
-  overflow:hidden;display:flex;flex-direction:column;user-select:none}
+  overflow:hidden;display:flex;flex-direction:column;user-select:none;container-type:inline-size}
 
 /* ---- toolbar ---- */
 .cv3-bar{display:flex;flex-direction:column;gap:6px;
@@ -62,6 +64,9 @@
 .cv3-hint{position:absolute;left:14px;bottom:10px;right:14px;font-size:12px;color:var(--ink);
   pointer-events:none;text-shadow:0 1px 2px #000}
 .cv3-help{position:absolute;right:14px;top:11px;font-size:11px;color:var(--faint);pointer-events:none;text-align:right}
+/* A narrow viewer is usually a phone: the mouse help collides with the title
+   there, and right-drag and scroll-zoom don't exist on a touchscreen. */
+@container (max-width:600px){.cv3-help{display:none}}
 .cv3-tip{position:absolute;display:none;pointer-events:none;background:rgba(11,15,23,.96);
   border:1px solid var(--rule-2);border-radius:4px;padding:7px 9px;font-size:12px;line-height:1.45;
   max-width:260px;z-index:5}

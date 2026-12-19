@@ -13,8 +13,24 @@ toolbarMode = "minimal"
 # CHANGED 2026-11-29: dark mode for the whole app. The colours match the 3D
 # viewer (components/viewer3d.css) so the model sits in the page without a
 # visible box around it.
-primaryColor = "#dc2626"
+#
+# CHANGED 2026-12-19 (design pass): the accent is ink, not red. Red, orange,
+# yellow and green mean stress level (and errors) only; blue #7dd3fc is a
+# support and amber #ffd166 a load, everywhere. Selected things are ink, the
+# same as the viewer's selected buttons.
+# Type: Barlow, a DIN-style grotesque (DIN lettering is what technical
+# drawings use); Semi Condensed for headings. If Google Fonts is unreachable
+# the page falls back to the system sans.
+primaryColor = "#e5e7eb"
 base = "dark"
 backgroundColor = "#0b0f17"
 secondaryBackgroundColor = "#111827"
 textColor = "#e5e7eb"
+borderColor = "#2a3547"
+linkColor = "#e5e7eb"
+linkUnderline = true
+font = "Barlow:https://fonts.googleapis.com/css2?family=Barlow:ital,wght@0,400;0,500;0,600;1,400&display=swap, sans-serif"
+headingFont = "Barlow Semi Condensed:https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600&display=swap, sans-serif"
+headingFontSizes = ["2.5rem", "1.6rem", "1.3rem", "1.1rem", "1rem", "0.9rem"]
+headingFontWeights = [600, 600, 600, 600, 500, 500]
+baseRadius = "0.25rem"
