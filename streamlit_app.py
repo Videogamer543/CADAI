@@ -629,16 +629,17 @@ with tab_fea:
     with col_in:
         st.subheader("1 · Part")
         up = st.file_uploader(
-            "STEP file (.step/.stp) or image of a flat part (.png/.jpg)",
+            "Upload a STEP file or a picture of a flat part",
             type=["step", "stp", "png", "jpg", "jpeg"],
             help="Images: dark part on a light background. STEP files are "
                  "solved as the real 3D solid.")
-        sample = st.selectbox("…or try a sample", ["—"] + list(SAMPLES))
+        sample = st.selectbox("…or try a sample", list(SAMPLES), index=None,
+                              placeholder="Choose a sample part")
 
         data = name = None
         if up is not None:
             data, name = up.getvalue(), up.name
-        elif sample != "—":
+        elif sample is not None:
             name = SAMPLES[sample]
             data = _sample_bytes(name)
 
@@ -695,7 +696,9 @@ with tab_fea:
             help="Anything this states (force, case, material, thickness) "
                  "overrides the boxes above.")
 
-        if not is_step:
+        # CHANGED 2026-12-19: these only apply to a picture, so they appear once
+        # one is loaded -- on first open the form is just part, material, load.
+        if name and not is_step:
             c5, c6 = st.columns(2)
             thickness = c5.number_input("Thickness (mm)", min_value=0.1,
                                         max_value=500.0, value=6.35, step=0.5)
@@ -718,13 +721,36 @@ with tab_fea:
         else:
             thickness, mesh_density, solve_3d_image = 6.35, "standard", True
             pocketing, rib_mm, density = False, 3.0, "normal"
-            st.caption("STEP files are always solved as the exact 3D solid "
-                       "read from the file. Thickness is measured, not typed.")
+            if is_step:
+                st.caption("STEP files are always solved as the exact 3D solid "
+                           "read from the file. Thickness is measured, not typed.")
 
     # ---------------- picks + view ----------------
     with col_out:
         if not data:
-            st.info("Upload a part or pick a sample on the left to get started.")
+            # CHANGED 2026-12-19: the empty half of the first screen shows a real
+            # result instead of a prompt. The picture is CADAI's own output for
+            # the textbook curved beam (data/samples/textbook_curved_beam.step,
+            # its own supports, 1.6 kN, 6061-T6, Locked scale) and the caption
+            # quotes that run's numbers. Re-render
+            # it if the viewer's look or the solver's answer changes.
+            img = os.path.join(ROOT, "data", "samples", "landing_stress_map.png")
+            if os.path.exists(img):
+                st.image(img, width="stretch")
+                st.caption("Example result: a half ring held at one end and "
+                           "pulled with 1.6 kN, solved by CADAI as a 3D solid. The inside of the "
+                           "curve near the support reaches 254 MPa: 92% of "
+                           "6061-T6's allowable, safety factor 1.09.")
+            st.markdown("**To start,** choose a sample part under 1 · Part. The "
+                        "textbook samples come with their supports and loads "
+                        "already placed, so Analyze is the only click left.")
+            acc = textbook.load_results()
+            if acc.get("mean_abs_error_pct") is not None:
+                st.caption(
+                    f"Checked against four textbook answers: mean difference "
+                    f"{acc['mean_abs_error_pct']:.2f}%, worst "
+                    f"{acc['worst_abs_error_pct']:.2f}% (3D solver). The hand "
+                    "calculations are on the Textbook answers tab.")
             st.stop()
 
         pk = _picks_key(file_id)
