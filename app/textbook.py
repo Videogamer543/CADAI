@@ -92,6 +92,26 @@ def post_pick(p):
     return q
 
 
+def _fit_at(x, vm, x0):
+    """von Mises at exactly x0, from a straight-line fit through (x, vm).
+
+    ADDED 2026-12-21. The cantilever and curved-beam readings used to take the
+    HIGHEST value in a band around the station. Bending stress rises towards
+    the support, so the max sat at the band's support-side edge, and a finer
+    mesh -- which puts a node nearer that edge -- read 1-3 % high while the
+    solver itself was converging (mesh study 2026-12-19: the cantilever at
+    x = 60 mm read +1.43 %, exactly sigma(58 mm)). Bending stress is linear in
+    x on these faces, so a line through the band, read at the station, has no
+    such bias. Falls back to the nearest node when the band is too thin."""
+    x, vm = np.asarray(x, float), np.asarray(vm, float)
+    if x.size >= 3 and np.ptp(x) > 1e-6:
+        a, b = np.polyfit(x, vm, 1)
+        return float(a * x0 + b)
+    if x.size:
+        return float(vm[np.argmin(np.abs(x - x0))])
+    return float("nan")
+
+
 def _vm_mpa(res):
     """(verts mm, von Mises MPa) on the solved surface. vpct is von Mises
     over the hottest value outside the clamp/load collars, so vpct * peak
@@ -161,8 +181,11 @@ def _cantilever():
         V, vm = _vm_mpa(res)
         out = []
         for x in xs:
-            band = np.abs(V[:, 0] - x) < 2.0
-            out.append(float(vm[band].max()) if band.any() else float("nan"))
+            band = np.abs(V[:, 0] - x) < 4.0
+            # top and bottom faces only: that is where M c / I is the stress
+            faces = [band & (np.abs(V[:, 1] - y) < 0.05) for y in (0.0, H)]
+            vals = [_fit_at(V[f, 0], vm[f], x) for f in faces if f.any()]
+            out.append(max(vals) if vals else float("nan"))
         return out
 
     return {
@@ -189,7 +212,9 @@ def _cantilever():
                         "tip (pushed down)", "-y")],
         "readings": [(f"Top/bottom surface at x = {x:g} mm",
                       F * (L - x) * (H / 2) / I) for x in xs],
-        "where": "highest von Mises on the surface within 2 mm of each station",
+        "where": "von Mises on the top and bottom faces at each station "
+                 "(a straight-line fit through 4 mm either side, read at "
+                 "the station)",
         "build": build, "read": read,
     }
 
@@ -216,11 +241,11 @@ def _curved():
     def read(res):
         V, vm = _vm_mpa(res)
         r = np.hypot(V[:, 0], V[:, 1])
-        sec = (np.abs(V[:, 0]) < 1.0) & (V[:, 1] > 0)
+        sec = (np.abs(V[:, 0]) < 4.0) & (V[:, 1] > 0)
         inn = sec & (r < ri + 0.4)
         out = sec & (r > ro - 0.4)
-        return [float(vm[inn].max()) if inn.any() else float("nan"),
-                float(vm[out].max()) if out.any() else float("nan")]
+        return [_fit_at(V[inn, 0], vm[inn], 0.0),
+                _fit_at(V[out, 0], vm[out], 0.0)]
 
     return {
         "key": "curved",
@@ -252,8 +277,9 @@ def _curved():
                         "right end (pulled)", "-y")],
         "readings": [("Inner edge, halfway round", s_in),
                      ("Outer edge, halfway round", s_out)],
-        "where": "highest von Mises on the inner and outer walls at the top "
-                 "of the arch (90° from both ends)",
+        "where": "von Mises on the inner and outer walls at the top "
+                 "of the arch (90° from both ends; a straight-line fit "
+                 "through 4 mm either side, read at the top)",
         "build": build, "read": read,
     }
 
