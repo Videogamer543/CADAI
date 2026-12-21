@@ -40,7 +40,13 @@ NOT in the ladder. Measured on a 40-tooth pulley it took 104 seconds and
 produced zero tetrahedra -- it removes the small faces the part is made of.
 
 Usage:  python -m app.vol_worker <step_path> <out_npz> [target_tets]
-                                [strategy] [max_accept_tets]
+                                [strategy] [max_accept_tets] [zones_json]
+
+zones_json (ADDED 2026-12-21) is the hot-spot refinement pass: a JSON file
+holding a list of {"c": [x, y, z], "r": radius, "h": size}. The graded rung
+adds one Ball size field per zone to the Min field it already builds, and the
+rest of the part is sized exactly as on the first pass. Other rungs refuse it
+(see build), so a refined mesh is never a silently unrefined one.
 """
 import sys
 import numpy as np
@@ -181,7 +187,19 @@ def _curved_faces(gmsh):
     return out
 
 
-def _graded_fields(gmsh, curved, h_far, k, h_floor):
+def _zone_tets(zones):
+    """Predicted EXTRA elements the refinement zones add. Each zone is
+    counted as a whole ball at its own size, including the part of the ball
+    outside the solid, so this errs high."""
+    n = 0.0
+    for z in zones or ():
+        r, h = float(z["r"]), float(z["h"])
+        if r > 0 and h > 0:
+            n += TETS_PER_H3 * (4.0 / 3.0) * np.pi * r ** 3 / h ** 3
+    return n
+
+
+def _graded_fields(gmsh, curved, h_far, k, h_floor, zones=None):
     """Background size field: Min over one Distance+Threshold per size bucket.
 
     Faces are bucketed by target size (ratio 1.3 between buckets) so a part
@@ -212,6 +230,19 @@ def _graded_fields(gmsh, curved, h_far, k, h_floor):
         f.setNumber(th, "DistMin", 0.0)
         f.setNumber(th, "DistMax", GRADED_REACH * b["r"] + 5.0 * b["h"])
         ths.append(th)
+    for z in zones or ():
+        # Hot-spot zone: size h inside radius r, blending to h_far over one
+        # more radius. Min takes the smaller size everywhere, so a zone can
+        # only make the mesh finer than the graded field already asks for.
+        b = f.add("Ball")
+        f.setNumber(b, "XCenter", float(z["c"][0]))
+        f.setNumber(b, "YCenter", float(z["c"][1]))
+        f.setNumber(b, "ZCenter", float(z["c"][2]))
+        f.setNumber(b, "Radius", float(z["r"]))
+        f.setNumber(b, "Thickness", float(z["r"]))
+        f.setNumber(b, "VIn", float(max(z["h"], h_floor)))
+        f.setNumber(b, "VOut", float(h_far))
+        ths.append(b)
     if not ths:
         return None
     mn = f.add("Min")
@@ -249,8 +280,14 @@ def _estimate_tets(curved, vol, h_far, k, h_floor):
     return n
 
 
-def _attempt_graded(gmsh, path, target_tets, alg3d, facet_tol, max_accept=0):
-    """The graded rung. Same contract as _attempt."""
+def _attempt_graded(gmsh, path, target_tets, alg3d, facet_tol, max_accept=0,
+                    zones=None):
+    """The graded rung. Same contract as _attempt.
+
+    With zones, the far field and k are still chosen against target_tets, so
+    everything outside the zones is sized as on the first pass, and the
+    zones' predicted count is added to the budget the size loop checks, so it
+    does not coarsen the rest of the part to pay for them."""
     gmsh.open(path)
     gmsh.model.occ.synchronize()
     xa, ya, za, xb, yb, zb = gmsh.model.getBoundingBox(-1, -1)
@@ -282,7 +319,9 @@ def _attempt_graded(gmsh, path, target_tets, alg3d, facet_tol, max_accept=0):
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
 
-    cap = int(max(target * 1.6, target + 2000))
+    z_extra = _zone_tets(zones)
+    want = target + z_extra
+    cap = int(max(target * 1.6, target + 2000) + z_extra)
     ceiling = int(max(0, max_accept))
     k = GRADED_K
     # Pick k from the prediction first: the finest sizing (smallest k, never
@@ -305,14 +344,14 @@ def _attempt_graded(gmsh, path, target_tets, alg3d, facet_tol, max_accept=0):
     for _ in range(4):
         h_floor = h_far / 25.0
         gmsh.model.mesh.clear()
-        _graded_fields(gmsh, curved, h_far, k, h_floor)
+        _graded_fields(gmsh, curved, h_far, k, h_floor, zones)
         gmsh.option.setNumber("Mesh.MeshSizeMax", h_far)
         gmsh.option.setNumber("Mesh.MeshSizeMin", h_floor)
         gmsh.model.mesh.generate(3)
         n = _count_tets(gmsh)
         if not n:
             raise RuntimeError("no tetrahedra produced")
-        if best_n is None or abs(n - target) < abs(best_n - target) \
+        if best_n is None or abs(n - want) < abs(best_n - want) \
                 or (best_n > cap and n < best_n):
             best_n, best = n, _harvest(gmsh)
         if n <= cap:
@@ -322,10 +361,12 @@ def _attempt_graded(gmsh, path, target_tets, alg3d, facet_tol, max_accept=0):
         # zones keep their shape and the bores stay the finest thing in the
         # mesh. Only when k has nothing left to give does the far field grow.
         est = _estimate_tets(curved, vol, h_far, k, h_far / 25.0)
-        goal = target * est / max(n, 1)
+        n_base = max(n - z_extra, 0.5 * n)       # the zones are not k's to fix
+        goal = target * est / max(n_base, 1)
         k_new = pick_k(goal, h_far)
         if k_new >= 0.999 or k_new <= k * 1.01:
-            h_far *= float(np.clip((n / float(target)) ** (1.0 / 3.0), 1.1, 2.2))
+            h_far *= float(np.clip((n_base / float(target)) ** (1.0 / 3.0),
+                                   1.1, 2.2))
         k = max(k_new, k * 1.1)
     coords, tets, surf = best
     n_tets = int(tets.shape[0])
@@ -458,7 +499,7 @@ def _attempt(gmsh, path, target_tets, curv, alg3d, minf, facet_tol, heal=False,
     return coords, tets, surf, n_tets, cap
 
 
-def build(path, target_tets=16000, strategy=0, max_accept=0):
+def build(path, target_tets=16000, strategy=0, max_accept=0, zones=None):
     """Run ONE strategy, in this process, and return its mesh.
 
     The ladder deliberately does NOT live in here any more. It used to: one
@@ -488,12 +529,14 @@ def build(path, target_tets=16000, strategy=0, max_accept=0):
     label, curv, alg3d, minf, tol = spec[:5]
     heal = bool(spec[5]) if len(spec) > 5 else False
     graded = bool(spec[6]) if len(spec) > 6 else False     # ADDED 2026-11-28
+    if zones and not graded:
+        raise RuntimeError("refinement zones need the graded rung")
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         if graded:
             coords, tets, surf, n_tets, cap = _attempt_graded(
-                gmsh, path, target_tets, alg3d, tol, max_accept)
+                gmsh, path, target_tets, alg3d, tol, max_accept, zones)
         else:
             coords, tets, surf, n_tets, cap = _attempt(
                 gmsh, path, target_tets, curv, alg3d, minf, tol, heal,
@@ -526,7 +569,12 @@ def main():
     # argv[5] -- the solver's ceiling. Optional, and absent means "refuse
     # nothing on size", so running this module by hand still works.
     max_accept = int(sys.argv[5]) if len(sys.argv) > 5 else 0
-    nodes, tets, surf, note = build(path, target, strategy, max_accept)
+    zones = None
+    if len(sys.argv) > 6:
+        import json
+        with open(sys.argv[6]) as fh:
+            zones = json.load(fh)
+    nodes, tets, surf, note = build(path, target, strategy, max_accept, zones)
     np.savez_compressed(out, nodes=nodes.astype(np.float64),
                         tets=tets.astype(np.int32),
                         surf=surf.astype(np.int32),

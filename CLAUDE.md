@@ -50,6 +50,16 @@ before relying on it.
   The results file records OS, Python and package versions under
   `environment`; compare like with like, and don't commit results from an
   environment other than the one the baseline came from.
+  Since 2026-12-21 validate3d runs every case twice: first mesh only, and
+  with the mesh check (hot-spot refinement in `analysis3d.run`, `refine=`).
+  Linux container, 2026-12-21: first mesh mean 0.58%, worst 1.86% (plate);
+  with the check mean 0.37%, worst 1.33% (curved beam inner edge). The
+  committed results file predates this and needs regenerating in the
+  baseline environment.
+- The mesh check runs by itself only when its time estimate fits
+  `CADAI_REFINE_BUDGET_S` (10 s); otherwise Results offers a "Check the mesh"
+  button. Measured on one core (like Cloud Run): plate first answer ~6 s and
+  check offered (~7.5 s more); the other three refine within 4–7 s total.
 - Run `python tools/validate.py` after touching `fem.py`.
 - Streamlit: test headless with `streamlit.testing.v1.AppTest` where possible;
   viewer mouse interaction needs a real browser.

@@ -508,7 +508,12 @@ with tab_book:
             f"**All readings:** mean difference "
             f"**{saved_res.get('mean_abs_error_pct', 0):.2f}%**, worst "
             f"**{saved_res.get('worst_abs_error_pct', 0):.2f}%** "
-            f"(solved {saved_res.get('generated', '?')}).")
+            f"(solved {saved_res.get('generated', '?')}"
+            + (", with the mesh check; first mesh alone: mean "
+               f"{saved_res['first_mesh_mean_abs_error_pct']:.2f}%, worst "
+               f"{saved_res['first_mesh_worst_abs_error_pct']:.2f}%"
+               if "first_mesh_mean_abs_error_pct" in saved_res else "")
+            + ").")
     for case in textbook.CASES:
         with st.container(border=True):
             st.markdown(f"#### {case['title']}")
@@ -541,8 +546,12 @@ with tab_book:
                     hide_index=True, width="stretch")
                 st.caption(
                     f"Read as: {case['where']}. "
-                    f"{summ.get('n_elems', 0):,} quadratic tets, "
-                    f"{summ.get('elapsed_s', 0)} s"
+                    f"{summ.get('n_elems', 0):,} quadratic tets"
+                    + (f" after the mesh check (from "
+                       f"{summ['refine_mesh1_tets']:,}; peak moved "
+                       f"{summ['refine_change_pct']:+.1f}%)"
+                       if summ.get("refine_pass") else "")
+                    + f", {summ.get('elapsed_s', 0)} s"
                     + (" · solved just now" if case["key"] in live else "")
                     + (f" · {summ['support_note']}"
                        if summ.get("support_note") else ""))
@@ -749,8 +758,11 @@ with tab_fea:
                 st.caption(
                     f"Checked against four textbook answers: mean difference "
                     f"{acc['mean_abs_error_pct']:.2f}%, worst "
-                    f"{acc['worst_abs_error_pct']:.2f}% (3D solver). The hand "
-                    "calculations are on the Textbook answers tab.")
+                    f"{acc['worst_abs_error_pct']:.2f}% (3D solver"
+                    + (", with the mesh check"
+                       if "first_mesh_mean_abs_error_pct" in acc else "")
+                    + "). The hand calculations are on the Textbook answers "
+                    "tab.")
             st.stop()
 
         pk = _picks_key(file_id)
@@ -883,8 +895,11 @@ with tab_fea:
         # ---------- run ----------
         st.subheader("4 · Analyze")
         go_btn = st.button("Analyze", type="primary", width="stretch")
+        # Set by the "Check the mesh" button under Results: the same analysis
+        # again, with the hot-spot refinement forced on.
+        check_mesh = bool(st.session_state.pop("_check_mesh", False))
 
-        if go_btn:
+        if go_btn or check_mesh:
             # A plain-English description overrides the boxes for anything it states.
             ctx = {}
             lc, ori, ld, md, mat, th = load_case, orientation, load, mode, material, thickness
@@ -908,12 +923,14 @@ with tab_fea:
                 st.stop()
             t0 = time.monotonic()
             try:
-                with st.spinner("Meshing and solving…"):
+                with st.spinner("Checking the mesh at the hot spots…"
+                                if check_mesh else "Meshing and solving…"):
                     if solve_3d_image or is_step:
                         res = analysis3d.run(
                             data, filename=name, material=mat, mode=md,
                             load_case=lc, orientation=ori, load=ld,
-                            thickness_mm=th, picks=[dict(p) for p in picks])
+                            thickness_mm=th, picks=[dict(p) for p in picks],
+                            refine=True if check_mesh else "auto")
                     else:
                         res = analysis.run(
                             data, material=mat, mode=md, load_case=lc,
@@ -983,6 +1000,35 @@ with tab_fea:
                     st.markdown('<span class="verdict-bad">Predicted to yield — '
                                 'peak stress is above the allowable.</span>',
                                 unsafe_allow_html=True)
+
+            # ADDED 2026-12-21: the two-mesh check (app/analysis3d.py).
+            if res.get("refine_pass"):
+                chg = float(res.get("refine_change_pct") or 0.0)
+                n1, n2 = res.get("refine_mesh1_tets"), res.get("mesh_tets")
+                verdict_txt = {
+                    "settled": "The peak has settled.",
+                    "still moving": ("The peak is still moving: treat it as "
+                                     f"±{abs(chg):.1f}%."),
+                    "unsettled": ("The peak moved a lot between the two "
+                                  "meshes, so treat it with caution."),
+                }.get(res.get("refine_verdict"), "")
+                st.caption(
+                    f"**Mesh check:** the peak changed {chg:+.1f}% when the "
+                    f"mesh was refined at the {res.get('refine_zones')} "
+                    f"hottest spots ({n1:,} → {n2:,} elements). "
+                    + verdict_txt + " The numbers above are from the refined "
+                    "mesh.")
+            elif res.get("refine_offered") and res.get("_fid") == file_id:
+                cc1, cc2 = st.columns([0.7, 0.3], vertical_alignment="center")
+                cc1.caption(
+                    "**Mesh check not run:** refining the hot spots and "
+                    "solving again would take about "
+                    f"{res.get('refine_estimate_s', 0):.0f} s more on this "
+                    "server. It shows how much the peak moves on a finer "
+                    "mesh.")
+                if cc2.button("Check the mesh", width="stretch"):
+                    st.session_state["_check_mesh"] = True
+                    st.rerun()
 
             # ADDED 2026-11-29
             if res.get("support_note"):
@@ -1148,6 +1194,17 @@ with tab_fea:
                     "material": res.get("material"),
                     "mode": res.get("mode"),
                     "time (s)": round(res.get("elapsed_s", 0), 2),
+                    "mesh check": (
+                        f"refined at {res.get('refine_zones')} hot spots, "
+                        f"{res.get('refine_mesh1_tets'):,} → "
+                        f"{res.get('mesh_tets'):,} elements, first-mesh peak "
+                        f"{(res.get('refine_peak1_vm') or 0) / 1e6:.2f} MPa, "
+                        f"change {res.get('refine_change_pct'):+.2f}%, "
+                        f"{res.get('refine_seconds')} s"
+                        if res.get("refine_pass") else
+                        res.get("refine_skipped") or res.get("refine_error")
+                        or ("offered, not run (time budget)"
+                            if res.get("refine_offered") else None)),
                 })
 
             # ---- downloads ----
@@ -1155,7 +1212,9 @@ with tab_fea:
             summary = {k: res.get(k) for k in (
                 "_name", "material", "mode", "load_case", "peak_vm", "allowable_pa",
                 "safety_factor", "max_disp_m", "thickness_mm", "n_elems", "n_dofs",
-                "element", "drivers", "callouts", "pocketing", "elapsed_s")}
+                "element", "drivers", "callouts", "pocketing", "elapsed_s",
+                "refine_pass", "refine_mesh1_tets", "refine_peak1_vm",
+                "refine_change_pct")}
             d1.download_button("Download summary (JSON)", json.dumps(summary, indent=2, default=str),
                                file_name="cadai_result.json", mime="application/json",
                                width="stretch")

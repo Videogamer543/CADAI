@@ -524,11 +524,145 @@ def _mesh_image(data: bytes, thickness_mm: float, px_per_mm=None,
     return nodes_m * 1000.0, tets, (W, H), len(holes), px_per_mm
 
 
+# ---------------------------------------------------------------------------
+# Mesh check: refine at the hot spots and solve again (ADDED 2026-12-21)
+#
+# The first mesh is sized from the GEOMETRY (curved faces get fine elements),
+# which knows nothing about where the stress actually peaks. The 2D path has
+# re-meshed from its first answer for a long time (analysis.refine_by_field);
+# the solid path had no such pass, and the 2026-12-19 mesh study showed what
+# that costs: the plate-with-hole peak read -1.86 % at the app's 8.5k elements
+# and +0.46 % at 49k. This pass halves the element size in a few balls round
+# the hottest surface points, solves again, and REPORTS how far the peak
+# moved -- a two-mesh check, the honest kind, not a claim of convergence.
+#
+# Nothing here is learned or remembered between parts: the zones come from
+# this part's own first solve, and the same part always gets the same zones.
+# ---------------------------------------------------------------------------
+REFINE_HOT = 0.70          # surface points at >= 70 % of the reported peak
+REFINE_MAX_ZONES = 4
+REFINE_RADIUS = 2.0        # zone radius, in local element sizes
+REFINE_SHRINK = 0.6        # element size inside a zone, vs the first mesh
+# Whole-analysis budget for deciding whether the check runs by itself. Past
+# it the first answer is returned and the app offers the check as a button.
+REFINE_BUDGET_S = float(os.environ.get("CADAI_REFINE_BUDGET_S", "10"))
+
+
+def _local_size(nodes_mm, tets):
+    """Mean length of the edges meeting at each node (mm)."""
+    t = np.asarray(tets)[:, :4]
+    P = np.asarray(nodes_mm, float)
+    n = P.shape[0]
+    acc, cnt = np.zeros(n), np.zeros(n)
+    for a, b in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
+        L = np.linalg.norm(P[t[:, a]] - P[t[:, b]], axis=1)
+        for c in (a, b):
+            np.add.at(acc, t[:, c], L)
+            np.add.at(cnt, t[:, c], 1)
+    return acc / np.maximum(cnt, 1)
+
+
+def hot_zones(res, nodes_mm, tets, *, hot=None, max_zones=None):
+    """Balls round the hottest surface points of a solved part.
+
+    Only points the reported peak is taken from get a vote: the clamp and load
+    collars are excluded (vexcl), because the stress there is singular and
+    grows without limit as the mesh refines -- refining it would chase a
+    number that means nothing. Greedy: the hottest point seeds a zone, every
+    hot point inside it is covered, repeat."""
+    from scipy.spatial import cKDTree
+    hot = REFINE_HOT if hot is None else hot
+    max_zones = REFINE_MAX_ZONES if max_zones is None else max_zones
+    V = np.asarray(res.get("verts") or [], float).reshape(-1, 3)
+    pct = np.asarray(res.get("vpct") or [], float)
+    if V.shape[0] == 0 or pct.shape[0] != V.shape[0]:
+        return []
+    ex = np.asarray(res.get("vexcl") or np.zeros(len(pct)), int).astype(bool)
+    cand = np.where((pct >= hot) & ~ex)[0]
+    if cand.size == 0:
+        return []
+    cand = cand[np.argsort(-pct[cand], kind="stable")]
+    h_node = _local_size(nodes_mm, tets)
+    _d, near = cKDTree(np.asarray(nodes_mm, float)).query(V[cand])
+    zones = []
+    covered = np.zeros(cand.size, bool)
+    for i in range(cand.size):
+        if covered[i]:
+            continue
+        h = float(h_node[near[i]])
+        r = REFINE_RADIUS * h
+        c = V[cand[i]]
+        zones.append({"c": [round(float(x), 4) for x in c],
+                      "r": round(r, 4), "h": round(REFINE_SHRINK * h, 4)})
+        covered |= np.linalg.norm(V[cand] - c, axis=1) <= r
+        if len(zones) >= max_zones:
+            break
+    return zones
+
+
+def _mesh_step_zones(data, target_tets, max_accept, zones):
+    """The refined mesh: the graded rung only, with the zones added.
+
+    No ladder. The first pass already found out which rung meshes this solid;
+    the caller only gets here when that was the graded one, and if adding the
+    zones breaks it the check is simply skipped -- the first answer stands."""
+    import json
+    import hashlib
+    zj = json.dumps(zones, sort_keys=True)
+    key = _cache_key(data, target_tets) + hashlib.sha256(
+        zj.encode()).hexdigest()[:12]
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit[0], hit[1]
+    td = tempfile.mkdtemp(prefix="stressviz_ref_")
+    try:
+        sp = os.path.join(td, "part.step")
+        out = os.path.join(td, "vol.npz")
+        zp = os.path.join(td, "zones.json")
+        with open(sp, "wb") as fh:
+            fh.write(data)
+        with open(zp, "w") as fh:
+            fh.write(zj)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+        r = subprocess.run(
+            [sys.executable, "-m", "app.vol_worker", sp, out,
+             str(int(target_tets)), "0", str(int(max_accept)), zp],
+            cwd=root, env=env, capture_output=True,
+            timeout=int(max(30, MESH_RUNG_MIN_S)))
+        if r.returncode != 0 or not os.path.exists(out):
+            err = (r.stderr or b"").decode("utf8", "replace").strip()
+            raise RuntimeError(err.splitlines()[-1] if err else "no message")
+        with np.load(out) as d:
+            nodes = np.array(d["nodes"], dtype=np.float64)
+            tets = np.array(d["tets"]).astype(np.int64)
+        _cache_put(key, nodes, tets, "")
+        return nodes, tets
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _verdict(change_pct):
+    """One plain sentence on what a peak change between two meshes means."""
+    a = abs(change_pct)
+    if a < 2.0:
+        return "settled"
+    if a <= 5.0:
+        return "still moving"
+    return "unsettled"
+
+
 def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
         mode="structural", load_case="cantilever", orientation="horizontal",
         load=500.0, thickness_mm=6.35, px_per_mm=None,
-        target_tets=TARGET_TETS, picks=None):
-    """Solid stress map. Returns the payload the 3D viewer paints."""
+        target_tets=TARGET_TETS, picks=None, refine="auto"):
+    """Solid stress map. Returns the payload the 3D viewer paints.
+
+    refine: "auto" runs the mesh check (STEP files only) when the estimate
+    says it fits REFINE_BUDGET_S, otherwise returns the first answer with
+    refine_offered set; True always runs it; False never does."""
+    t_run = time.time()
     from .fem3d import solve_solid
 
     from .fem3d import _mkl_spsolve
@@ -551,7 +685,9 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
             "gets what it forces, and is solved with linear elements instead; "
             "the mesh note below says when that happened.")
 
-    if name.endswith(".step") or name.endswith(".stp"):
+    is_step = name.endswith(".step") or name.endswith(".stp")
+    _mesh_note = ""
+    if is_step:
         nodes_mm, tets, _mesh_note = _mesh_step(data, target_tets, max_accept)
         if _mesh_note:
             extra["mesh_note"] = _mesh_note
@@ -599,10 +735,77 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
             "and the deflection as optimistic — the shape of the field is "
             "still right, the magnitude is the part to distrust.")
 
+    t_mesh1 = time.time() - t_run
+    t0 = time.time()
     res = solve_solid(nodes_mm, tets, E=mat["E"], nu=mat["nu"],
                       load_case=load_case, orientation=orientation,
                       load=float(load), quadratic=quadratic,
                       picks=picks)
+    t_solve1 = time.time() - t0
+
+    # ---- mesh check -------------------------------------------------------
+    # Only on a STEP solid meshed by the graded rung with quadratic elements:
+    # a fallback rung's mesh cannot take the zones, and a linear mesh's peak
+    # is a known underestimate, so a "change" between two of them would be a
+    # number with no meaning.
+    extra["refine_pass"] = False
+    if is_step and refine and quadratic and not _mesh_note:
+        why_not = None
+        zones = hot_zones(res, nodes_mm, tets)
+        n1 = int(np.asarray(tets).shape[0])
+        if not zones:
+            why_not = "no hot spot away from the supports and loads"
+        else:
+            # Keep the refined mesh inside what this server can solve with
+            # quadratic elements: drop the coolest zones until it fits.
+            from .vol_worker import _zone_tets
+            dofs_per_tet = est_dofs / max(n1, 1)
+            while zones and dofs_per_tet * (n1 + 0.5 * _zone_tets(zones)) \
+                    > max_p2:
+                zones = zones[:-1]
+            if not zones:
+                why_not = "a finer mesh would not fit this server's solver"
+        est_n2 = n1 + 0.5 * _zone_tets(zones) if zones else n1
+        # Time estimate from THIS run's own timings: the solve scales a little
+        # faster than the element count, the remesh costs what the first
+        # one did (or a couple of seconds when that came from the cache).
+        est_t2 = (max(t_mesh1, 2.0)
+                  + t_solve1 * (est_n2 / max(n1, 1)) ** 1.2)
+        extra["refine_estimate_s"] = round(est_t2, 1)
+        if why_not is None and refine == "auto" and \
+                (time.time() - t_run) + est_t2 > REFINE_BUDGET_S:
+            why_not = "budget"
+        if why_not is None:
+            try:
+                t0 = time.time()
+                nodes2, tets2 = _mesh_step_zones(data, target_tets,
+                                                 max_accept, zones)
+                n2 = int(np.asarray(nodes2).shape[0])
+                if P2_DOFS_PER_NODE * n2 > max_p2:
+                    raise RuntimeError("refined mesh past the quadratic limit")
+                res2 = solve_solid(nodes2, tets2, E=mat["E"], nu=mat["nu"],
+                                   load_case=load_case,
+                                   orientation=orientation, load=float(load),
+                                   quadratic=True, picks=picks)
+                p1, p2 = float(res["peak_vm"]), float(res2["peak_vm"])
+                change = 100.0 * (p2 / p1 - 1.0) if p1 > 0 else 0.0
+                extra["refine_pass"] = True
+                extra["refine_zones"] = len(zones)
+                extra["refine_mesh1_tets"] = n1
+                extra["refine_peak1_vm"] = p1 * MODE_KT.get(mode, 1.0)
+                extra["refine_change_pct"] = round(change, 2)
+                extra["refine_verdict"] = _verdict(change)
+                extra["refine_seconds"] = round(time.time() - t0, 1)
+                extra["mesh_tets"] = int(np.asarray(tets2).shape[0])
+                extra["est_p2_dofs"] = int(P2_DOFS_PER_NODE * n2)
+                extra.pop("refine_estimate_s", None)
+                res = res2
+            except Exception as ex:          # the first answer still stands
+                extra["refine_error"] = str(ex)[:200]
+        elif why_not == "budget":
+            extra["refine_offered"] = True
+        else:
+            extra["refine_skipped"] = why_not
 
     # Same stress-concentration multiplier the flat path applies, so a part
     # analysed both ways reports one safety factor, not two.

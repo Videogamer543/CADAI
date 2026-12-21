@@ -349,8 +349,13 @@ def post_picks(case):
     return [post_pick(p) for p in case["picks"]]
 
 
-def solve(case, step_bytes=None, material=None):
-    """Solve one case through the same call the Analyze button makes."""
+def solve(case, step_bytes=None, material=None, refine=True):
+    """Solve one case through the same call the Analyze button makes.
+
+    refine=True (the default here) always runs the mesh check, so the
+    published answer does not depend on how fast the machine was; the
+    Analyze button uses "auto". tools/validate3d.py also runs refine=False
+    to record the first-mesh answer beside it."""
     from . import analysis3d, materials
     if step_bytes is None:
         with open(os.path.join(SAMPLES_DIR, case["file"]), "rb") as fh:
@@ -359,7 +364,8 @@ def solve(case, step_bytes=None, material=None):
     t0 = time.time()
     res = analysis3d.run(step_bytes, filename=case["file"],
                          material=material or materials.DEFAULT,
-                         load=case["load_N"], picks=post_picks(case))
+                         load=case["load_N"], picks=post_picks(case),
+                         refine=refine)
     got = case["read"](res)
     rows = []
     for (name, ref), val in zip(case["readings"], got):
@@ -370,7 +376,10 @@ def solve(case, step_bytes=None, material=None):
             "n_elems": int(res.get("n_elems", 0)),
             "element": res.get("element"),
             "solver": res.get("linear_solver"),
-            "support_note": res.get("support_note")}, res
+            "support_note": res.get("support_note"),
+            "refine_pass": bool(res.get("refine_pass")),
+            "refine_mesh1_tets": res.get("refine_mesh1_tets"),
+            "refine_change_pct": res.get("refine_change_pct")}, res
 
 
 def load_results():

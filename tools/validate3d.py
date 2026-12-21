@@ -62,26 +62,46 @@ def main():
 
     out = {"generated": _dt.date.today().isoformat(),
            "environment": environment(), "cases": {}}
-    errs = []
-    print("%-36s %10s %10s %8s" % ("reading", "CADAI MPa", "textbook",
-                                   "error"))
+    errs, errs1 = [], []
+    print("%-36s %10s %10s %8s %11s" % ("reading", "CADAI MPa", "textbook",
+                                        "error", "first mesh"))
     for case in textbook.CASES:
-        summary, _res = textbook.solve(case)
+        # Twice: first mesh only, then with the mesh check (what the
+        # Textbook tab publishes). Both are explicit, so the result does
+        # not depend on whether this machine was fast enough for "auto".
+        first, _r = textbook.solve(case, refine=False)
+        summary, _res = textbook.solve(case, refine=True)
+        summary["rows_first_mesh"] = first["rows"]
+        summary["first_mesh_elems"] = first["n_elems"]
+        summary["first_mesh_elapsed_s"] = first["elapsed_s"]
         out["cases"][case["key"]] = summary
-        print(f"-- {case['title']}  ({summary['elapsed_s']} s, "
-              f"{summary['n_elems']:,} tets, {summary['solver']})")
+        chk = (f", mesh check {first['n_elems']:,} -> "
+               f"{summary['n_elems']:,} tets, peak "
+               f"{summary['refine_change_pct']:+.2f}%"
+               if summary.get("refine_pass") else ", mesh check skipped")
+        print(f"-- {case['title']}  ({first['elapsed_s']} s + "
+              f"{round(summary['elapsed_s'] - first['elapsed_s'], 2)} s"
+              f"{chk}, {summary['solver']})")
         if summary.get("support_note"):
             print("   " + summary["support_note"])
-        for r in summary["rows"]:
+        for r, r1 in zip(summary["rows"], first["rows"]):
             errs.append(abs(r["error_pct"]))
-            print("   %-33s %10.3f %10.3f %+7.2f%%" % (
-                r["name"], r["cadai_mpa"], r["textbook_mpa"], r["error_pct"]))
+            errs1.append(abs(r1["error_pct"]))
+            print("   %-33s %10.3f %10.3f %+7.2f%% %+10.2f%%" % (
+                r["name"], r["cadai_mpa"], r["textbook_mpa"], r["error_pct"],
+                r1["error_pct"]))
     out["mean_abs_error_pct"] = round(float(np.mean(errs)), 2)
     out["worst_abs_error_pct"] = round(float(np.max(errs)), 2)
+    out["first_mesh_mean_abs_error_pct"] = round(float(np.mean(errs1)), 2)
+    out["first_mesh_worst_abs_error_pct"] = round(float(np.max(errs1)), 2)
     with open(textbook.RESULTS_PATH, "w", encoding="utf8") as fh:
         json.dump(out, fh, indent=1)
-    print(f"\nmean |error| {out['mean_abs_error_pct']:.2f}%, "
-          f"worst {out['worst_abs_error_pct']:.2f}%")
+    print(f"\nwith the mesh check: mean |error| "
+          f"{out['mean_abs_error_pct']:.2f}%, worst "
+          f"{out['worst_abs_error_pct']:.2f}%")
+    print(f"first mesh only:     mean |error| "
+          f"{out['first_mesh_mean_abs_error_pct']:.2f}%, worst "
+          f"{out['first_mesh_worst_abs_error_pct']:.2f}%")
     env = out["environment"]
     print(f"environment: {env['os']}, Python {env['python']}, " + ", ".join(
         f"{k} {v}" for k, v in env["packages"].items() if v))
