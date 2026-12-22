@@ -62,6 +62,20 @@ _load_environment()
 
 from app import analysis, analysis3d, limits, loadctx, materials  # noqa: E402
 from app import textbook  # noqa: E402  ADDED 2026-11-29
+
+# ADDED 2026-12-22: Streamlit Cloud pulls new code into the RUNNING process.
+# This script is re-read on every rerun, but modules it imported stay cached
+# in sys.modules, so new page code met the old engine and failed with
+# "run() got an unexpected keyword argument 'refine'". Reload the engine
+# modules when they are older than the page that calls them.
+import importlib as _il  # noqa: E402
+import inspect as _insp  # noqa: E402
+if "refine" not in _insp.signature(analysis3d.run).parameters or \
+        "refine" not in _insp.signature(textbook.solve).parameters:
+    from app import vol_worker as _vw  # noqa: E402
+    _il.reload(_vw)
+    analysis3d = _il.reload(analysis3d)
+    textbook = _il.reload(textbook)
 from app.geometry import extract_polygons  # noqa: E402
 
 st.set_page_config(page_title="CADAI — free stress analysis", page_icon=None,
