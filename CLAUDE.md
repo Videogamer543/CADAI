@@ -85,9 +85,10 @@ before relying on it.
   `gcloud run services describe cadai --region us-central1 --format='value(spec.template.spec.containers[0].image)'`
   should contain `git rev-parse --short HEAD`.
 - The Dockerfile pins Debian 12 (`bookworm`): Debian 13 has no `calculix-ccx`
-  package. Don't add `calculix-ccx` to `packages.txt` unless Streamlit Cloud's
-  Debian version is known to have it: a missing package fails the install.
-  Without it the app runs and says CalculiX is not installed.
+  package. Never add `calculix-ccx` to `packages.txt`: Streamlit Cloud's Debian
+  version is not ours to choose, and a missing package fails the install.
+  There, `app/ccx_fetch.py` downloads a pinned, checksummed conda-forge build on
+  the first click instead. Test it with `ccx` absent from PATH.
 - Dockerfile copies folders one by one — a new top-level folder must be added.
 - Ask before pushing to `main` (it deploys live).
 

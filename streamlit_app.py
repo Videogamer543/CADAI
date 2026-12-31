@@ -79,6 +79,8 @@ if "system" not in _insp.signature(analysis3d.run).parameters or \
     analysis3d = _il.reload(analysis3d)
     textbook = _il.reload(textbook)
 from app import crosscheck  # noqa: E402  ADDED 2026-12-31
+if not hasattr(crosscheck, "needs_download"):       # same stale-module trap
+    crosscheck = _il.reload(crosscheck)
 from app.geometry import extract_polygons  # noqa: E402
 
 st.set_page_config(page_title="CADAI — free stress analysis", page_icon=None,
@@ -668,7 +670,10 @@ def _calculix_section(res, setup_now):
             return
         cc1.caption("**Second opinion:** solve the same mesh, supports, loads "
                     "and material again with CalculiX, the solver FreeCAD "
-                    "uses, and show the percent error.")
+                    "uses, and show the percent error."
+                    + (" The first use downloads CalculiX (about "
+                       f"{crosscheck.ccx_fetch.DOWNLOAD_MB} MB)."
+                       if crosscheck.needs_download() else ""))
         if not cc2.button("Compare with CalculiX", width="stretch"):
             return
         slots = limits.SOLVE_CONCURRENT > 0

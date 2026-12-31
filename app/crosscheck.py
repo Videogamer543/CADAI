@@ -26,6 +26,8 @@ import time
 
 import numpy as np
 
+from . import ccx_fetch
+
 # Both limits protect the web server: CalculiX factorises the matrix directly,
 # so a chunky part needs far more memory than CADAI's own iterative solve.
 # Measured 2026-12-31, one core: 53k unknowns 3 s / 235 MB, 139k 17 s / 790 MB.
@@ -45,7 +47,12 @@ class CrosscheckError(RuntimeError):
 
 
 def available():
-    return shutil.which("ccx") is not None
+    """CalculiX is here, or can be fetched on first use."""
+    return ccx_fetch.find() is not None or ccx_fetch.can_download()
+
+
+def needs_download():
+    return ccx_fetch.find() is None and ccx_fetch.can_download()
 
 
 # ------------------------------------------------------------ CADAI's side --
@@ -140,8 +147,10 @@ def inp_text(model):
 
 def solve(model, text=None):
     """Run CalculiX on the model and read back what it solved."""
-    if not available():
-        raise CrosscheckError("CalculiX is not installed on this server.")
+    try:
+        ccx = ccx_fetch.ensure()
+    except OSError as ex:
+        raise CrosscheckError(str(ex)) from ex
     folder = tempfile.mkdtemp(prefix="cadai_ccx_")
     try:
         with open(os.path.join(folder, "case.inp"), "w") as fh:
@@ -152,7 +161,7 @@ def solve(model, text=None):
         t0 = time.time()
         try:
             p = subprocess.run(
-                ["sh", "-c", f"ulimit -v {MEMORY_MB * 1024}; exec ccx case"],
+                ["sh", "-c", f'ulimit -v {MEMORY_MB * 1024}; exec "$0" case', ccx],
                 cwd=folder, env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, errors="replace",
                 timeout=TIMEOUT_S)
