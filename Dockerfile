@@ -1,7 +1,9 @@
 # StressViz — runs as-is on Google Cloud Run, on Hugging Face Spaces (Docker
 # SDK), and on any normal container host.
 # See DEPLOY_CLOUDRUN.md or DEPLOY_SPACE.md.
-FROM python:3.11-slim
+# Debian 12 (bookworm) by name: Debian 13 has no calculix-ccx package, and plain
+# "3.11-slim" moved to 13, which failed the build on 2026-12-31.
+FROM python:3.11-slim-bookworm
 
 # OpenCV / Triangle runtime deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
