@@ -7,6 +7,7 @@ FROM python:3.11-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 libglib2.0-0 build-essential \
     libglu1-mesa libxrender1 libxcursor1 libxft2 libxinerama1 \
+    calculix-ccx \
  && rm -rf /var/lib/apt/lists/*
 
 # Spaces runs the container as uid 1000, not root, and anything owned by root

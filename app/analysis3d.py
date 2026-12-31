@@ -656,12 +656,15 @@ def _verdict(change_pct):
 def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
         mode="structural", load_case="cantilever", orientation="horizontal",
         load=500.0, thickness_mm=6.35, px_per_mm=None,
-        target_tets=TARGET_TETS, picks=None, refine="auto"):
+        target_tets=TARGET_TETS, picks=None, refine="auto", system=None):
     """Solid stress map. Returns the payload the 3D viewer paints.
 
     refine: "auto" runs the mesh check (STEP files only) when the estimate
     says it fits REFINE_BUDGET_S, otherwise returns the first answer with
-    refine_offered set; True always runs it; False never does."""
+    refine_offered set; True always runs it; False never does.
+
+    system: optional dict, filled with the solved system behind the returned
+    answer (the refined one when the mesh check ran) for app/crosscheck.py."""
     t_run = time.time()
     from .fem3d import solve_solid
 
@@ -737,10 +740,11 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
 
     t_mesh1 = time.time() - t_run
     t0 = time.time()
+    solved = None if system is None else {}
     res = solve_solid(nodes_mm, tets, E=mat["E"], nu=mat["nu"],
                       load_case=load_case, orientation=orientation,
                       load=float(load), quadratic=quadratic,
-                      picks=picks)
+                      picks=picks, system=solved)
     t_solve1 = time.time() - t0
 
     # ---- mesh check -------------------------------------------------------
@@ -783,10 +787,12 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
                 n2 = int(np.asarray(nodes2).shape[0])
                 if P2_DOFS_PER_NODE * n2 > max_p2:
                     raise RuntimeError("refined mesh past the quadratic limit")
+                solved2 = None if system is None else {}
                 res2 = solve_solid(nodes2, tets2, E=mat["E"], nu=mat["nu"],
                                    load_case=load_case,
                                    orientation=orientation, load=float(load),
-                                   quadratic=True, picks=picks)
+                                   quadratic=True, picks=picks,
+                                   system=solved2)
                 p1, p2 = float(res["peak_vm"]), float(res2["peak_vm"])
                 change = 100.0 * (p2 / p1 - 1.0) if p1 > 0 else 0.0
                 extra["refine_pass"] = True
@@ -799,13 +805,20 @@ def run(data: bytes, *, filename="part", material="Aluminum 6061-T6",
                 extra["mesh_tets"] = int(np.asarray(tets2).shape[0])
                 extra["est_p2_dofs"] = int(P2_DOFS_PER_NODE * n2)
                 extra.pop("refine_estimate_s", None)
-                res = res2
+                res, solved = res2, solved2
             except Exception as ex:          # the first answer still stands
                 extra["refine_error"] = str(ex)[:200]
         elif why_not == "budget":
             extra["refine_offered"] = True
         else:
             extra["refine_skipped"] = why_not
+
+    if system is not None:
+        try:
+            from . import crosscheck
+            system.update(crosscheck.freeze(solved, mat["E"], mat["nu"]))
+        except Exception:       # an extra must never cost the user the answer
+            system.clear()
 
     # Same stress-concentration multiplier the flat path applies, so a part
     # analysed both ways reports one safety factor, not two.

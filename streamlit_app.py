@@ -70,12 +70,15 @@ from app import textbook  # noqa: E402  ADDED 2026-11-29
 # modules when they are older than the page that calls them.
 import importlib as _il  # noqa: E402
 import inspect as _insp  # noqa: E402
-if "refine" not in _insp.signature(analysis3d.run).parameters or \
+if "system" not in _insp.signature(analysis3d.run).parameters or \
         "refine" not in _insp.signature(textbook.solve).parameters:
     from app import vol_worker as _vw  # noqa: E402
+    from app import fem3d as _f3  # noqa: E402
     _il.reload(_vw)
+    _il.reload(_f3)
     analysis3d = _il.reload(analysis3d)
     textbook = _il.reload(textbook)
+from app import crosscheck  # noqa: E402  ADDED 2026-12-31
 from app.geometry import extract_polygons  # noqa: E402
 
 st.set_page_config(page_title="CADAI — free stress analysis", page_icon=None,
@@ -627,12 +630,115 @@ loaded from the sample list. The 2D solver with a converged mesh matches the
 same four cases to within 1%. Run `python tools/validate3d.py` and
 `python tools/validate.py` to reproduce.
 
+### Second opinion
+After a STEP part is solved, **Compare with CalculiX** gives the same mesh,
+supports, loads and material to CalculiX, the solver FreeCAD uses, and shows the
+percent error. It checks CADAI's solver. It cannot catch a load or support
+placed in the wrong spot, because both programs get the same one.
+
 ### Limits
 Linear static analysis only — no contact, plasticity, large deflection,
 vibration or heat. Always sanity-check a result that matters.
 
 Built with Python, scikit-fem, SciPy, gmsh, Triangle and Streamlit.
 """)
+
+
+def _setup_key(*inputs):
+    """Fingerprint of everything that decides the solved system, to tell
+    whether a stored result still belongs to what is on screen."""
+    return json.dumps(inputs, sort_keys=True, default=str)
+
+
+def _calculix_section(res, setup_now):
+    """ADDED 2026-12-31: the "Compare with CalculiX" button and its table."""
+    system = res.get("_system")
+    if not system:
+        return
+    if res.get("_setup") != setup_now:
+        st.caption("**CalculiX comparison:** the supports, loads or settings "
+                   "have changed since this result. Analyze again to compare.")
+        return
+    cmp_ = res.get("_ccx")
+    if cmp_ is None:
+        cc1, cc2 = st.columns([0.7, 0.3], vertical_alignment="center")
+        if not crosscheck.available():
+            cc1.caption("**CalculiX comparison:** CalculiX is not installed on "
+                        "this server.")
+            return
+        cc1.caption("**Second opinion:** solve the same mesh, supports, loads "
+                    "and material again with CalculiX, the solver FreeCAD "
+                    "uses, and show the percent error.")
+        if not cc2.button("Compare with CalculiX", width="stretch"):
+            return
+        slots = limits.SOLVE_CONCURRENT > 0
+        if slots and not limits.take_slot():
+            st.error("CADAI is already running its maximum number of "
+                     "analyses. Try again in a few seconds.")
+            return
+        t0 = time.monotonic()
+        try:
+            with st.spinner("Solving the same setup in CalculiX…"):
+                cmp_ = crosscheck.run(system, res)
+        except crosscheck.CrosscheckError as e:
+            cmp_ = {"error": str(e)}
+        except Exception as e:
+            cmp_ = {"error": f"The comparison failed: {e}"}
+        finally:
+            if slots:
+                limits.free_slot()
+                limits.record_solve_seconds(time.monotonic() - t0)
+        res["_ccx"] = cmp_
+        st.rerun()
+
+    st.markdown("**CADAI compared with CalculiX** (the solver FreeCAD uses)")
+    if cmp_.get("error"):
+        st.warning(cmp_["error"] + " The CADAI result above is unaffected.")
+        if st.button("Try the comparison again"):
+            res["_ccx"] = None
+            st.rerun()
+        return
+    if not cmp_["ok"]:
+        bad = ", ".join(c["name"].lower() for c in cmp_["checks"]
+                        if not c["ok"])
+        st.error("Setup mismatch, so no percent error is shown. CalculiX did "
+                 f"not solve the same problem (failed: {bad}).")
+    else:
+        st.dataframe(
+            [{"Result": f"{r['name']} ({r['unit']})",
+              "CADAI": f"{r['cadai']:.5g}", "CalculiX": f"{r['calculix']:.5g}",
+              # + 0.0 turns a rounded "-0.000" into "0.000"
+              "% error": f"{round(r['error_pct'], 3) + 0.0:.3f}%"}
+             for r in cmp_["rows"]],
+            hide_index=True, width="stretch")
+        kt = analysis3d.MODE_KT.get(res.get("mode"), 1.0)
+        st.caption(
+            "% error = (CADAI − CalculiX) ÷ CalculiX. The largest surface "
+            "stress difference at any one node is "
+            f"{cmp_['worst_surface_pct']:.2f}% of the peak. "
+            + ("This part was solved with simple 4-node elements, where "
+               "stress is constant inside each one. The two programs smooth "
+               "that very differently at the surface, so go by the “inside "
+               "any element” row and distrust the peak from either. "
+               if cmp_.get("linear") else
+               "The two programs work out surface stress differently, so a "
+               "small difference there is normal. ")
+            + (f"These are the stresses before the ×{kt:g} factor that this "
+               "“Check for” setting adds to the peak above. "
+               if kt != 1.0 else "")
+            + "**This shows the two solvers agree, not that the setup is "
+            "right:** both used the same mesh, supports and loads.")
+    with st.expander("How the setups were matched"):
+        st.dataframe(
+            [{"Check (read from CalculiX's own output)": c["name"],
+              "Off by": ("under 0.001%" if c["off"] < 1e-5
+                         else f"{100 * c['off']:.3f}%"),
+              "Result": "match" if c["ok"] else "MISMATCH"}
+             for c in cmp_["checks"]], hide_index=True, width="stretch")
+        st.caption(f"CalculiX took {cmp_['seconds']:.1f} s.")
+        st.download_button("Download the CalculiX input file (.inp)",
+                           cmp_["inp"], file_name="cadai_calculix.inp",
+                           mime="text/plain")
 
 
 # The FEA tab is filled LAST on purpose: it calls st.stop() when there is
@@ -912,6 +1018,8 @@ with tab_fea:
         # Set by the "Check the mesh" button under Results: the same analysis
         # again, with the hot-spot refinement forced on.
         check_mesh = bool(st.session_state.pop("_check_mesh", False))
+        setup_now = _setup_key(file_id, picks, material, load_case,
+                               orientation, load, load_text)
 
         if go_btn or check_mesh:
             # A plain-English description overrides the boxes for anything it states.
@@ -940,11 +1048,16 @@ with tab_fea:
                 with st.spinner("Checking the mesh at the hot spots…"
                                 if check_mesh else "Meshing and solving…"):
                     if solve_3d_image or is_step:
+                        # Kept with a STEP result for "Compare with CalculiX".
+                        system = {} if is_step else None
                         res = analysis3d.run(
                             data, filename=name, material=mat, mode=md,
                             load_case=lc, orientation=ori, load=ld,
                             thickness_mm=th, picks=[dict(p) for p in picks],
-                            refine=True if check_mesh else "auto")
+                            refine=True if check_mesh else "auto",
+                            system=system)
+                        res["_system"] = system
+                        res["_setup"] = setup_now
                     else:
                         res = analysis.run(
                             data, material=mat, mode=md, load_case=lc,
@@ -1069,6 +1182,8 @@ with tab_fea:
                                "calculation is on the Textbook answers tab.")
                 except Exception:
                     pass
+
+            _calculix_section(res, setup_now)
 
             if res.get("allowable_pa") and not _SCALE_SHOWN[0]:
                 _scale_radio()

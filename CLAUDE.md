@@ -14,6 +14,10 @@ before relying on it.
   - `analysis.py`, `analysis3d.py` — called directly by the Streamlit app
   - `step_exact.py` — exact mid-thickness OCC cut of a STEP (pocketing)
   - `textbook.py` — the four textbook cases, one definition each
+  - `crosscheck.py` — "Compare with CalculiX" button: gives the solved system
+    (`system=` dict from `analysis3d.run`) to CalculiX (`ccx`) and compares.
+    STEP only. Checks the solver, not the mesh or the picks. Never use it to
+    adjust a CADAI result. Limits: `CADAI_CCX_TIMEOUT_S`, `CADAI_CCX_MEMORY_MB`
 - `streamlit_app.py` + `components/viewer3d.js/.css` — THE front end going
   forward. Tabs: Stress analysis, Textbook answers, CADAIGPT, How it works.
   The FEA tab is filled LAST because it calls `st.stop()`.
@@ -23,6 +27,8 @@ before relying on it.
 - `tools/validate.py` (2D) and `tools/validate3d.py` (3D, writes
   `data/samples/textbook_results.json`) — accuracy checks against
   closed-form answers.
+- `tools/crosscheck_ccx.py` — CADAI vs CalculiX vs textbook on the same four
+  parts; `--break-setup` proves a wrong transfer is caught.
 
 ## Hard requirements
 
@@ -60,6 +66,11 @@ before relying on it.
   `CADAI_REFINE_BUDGET_S` (10 s); otherwise Results offers a "Check the mesh"
   button. Measured on one core (like Cloud Run): plate first answer ~6 s and
   check offered (~7.5 s more); the other three refine within 4–7 s total.
+- Run `python tools/crosscheck_ccx.py` (and `--break-setup`) after touching
+  `crosscheck.py` or how `fem3d.py` builds supports or loads. Linux container,
+  2026-12-31, CalculiX 2.21: peak von Mises within 0.22% with
+  the mesh check (plate on its first mesh: 1.15%), displacement and
+  in-element stress identical to 4 decimals of a percent.
 - Run `python tools/validate.py` after touching `fem.py`.
 - Streamlit: test headless with `streamlit.testing.v1.AppTest` where possible;
   viewer mouse interaction needs a real browser.

@@ -688,8 +688,11 @@ def _pick_facets3d(m, pick, boundary=None):
 
 def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
                 orientation="horizontal", load=500.0, quadratic=True,
-                picks=None):
+                picks=None, system=None):
     """
+    system   : optional dict, filled with the system that was solved so
+               app/crosscheck.py can hand it to CalculiX. Read-only extra:
+               it changes nothing in the solve.
     nodes_mm : (N,3) node coordinates in MILLIMETRES (STEP's native unit)
     tets     : (M,4) tetrahedra
     load     : total applied force, newtons
@@ -963,6 +966,8 @@ def solve_solid(nodes_mm, tets, *, E=69e9, nu=0.33, load_case="cantilever",
                 "their own (pressure, equal and opposite forces), check them.")
 
     u, solver_name = _linsolve(K, f, D, basis=basis)
+    if system is not None:
+        system.update(K=K, f=f, D=D, u=u, basis=basis)
 
     nd = basis.nodal_dofs
     disp = np.sqrt(sum(u[nd[i]] ** 2 for i in range(3)))
