@@ -19,6 +19,10 @@
               callouts, ramp, peak, allow, sf, kt, stats, info}
      saved    picks to restore (after a page reload)
      height   px
+     viewOnly true for the CalculiX viewer (ADDED 2027-01-02): orbit, zoom and
+              read stress, no placing. res then holds one surface and several
+              paints of it: {rid, v, t, vexcl, maps: {calculix, cadai,
+              difference}}; the switch between them stays in the browser.
    State out:
      picks    {full: [...], post: [...]}  -- post is what the solver reads
 */
@@ -52,6 +56,16 @@ function stressColor(v){
   }
   return [255, 0, 0];
 }
+// Difference map (CADAI - CalculiX): 0 = CADAI lower, 0.5 = same, 1 = higher.
+// Not green-to-red: those colours mean stress. Stops match .cv3-ramp.diff.
+function diffColor(v){
+  const lo = [20, 184, 166], mid = [148, 155, 168], hi = [192, 90, 240];
+  const t = Math.min(1, Math.abs(v - 0.5) * 2), c = v < 0.5 ? lo : hi;
+  return mid.map((m, j) => Math.round(m + (c[j] - m) * t));
+}
+const paintOf = R => R && R.diff ? diffColor : stressColor;
+const signed = (x, d = 2) => (x > 0 ? '+' : '') + fmt(x, d);
+const MAP_NAME = {calculix: 'CalculiX', cadai: 'CADAI', difference: 'Difference'};
 const rgb = c => 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
 const fmt = (x, d = 1) => (x == null || !isFinite(x)) ? '—' : (+x).toFixed(d);
 const esc = t => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
@@ -290,6 +304,7 @@ function newState(fid){
           v: {rx: -0.5, ry: 0.6, zoom: 1, panX: 0, panY: 0, drag: false, mode: 'rot'},
           pickMode: 'off', pickShape: 'point', loadKind: 'force', pressure: 1.0,
           picks: [], SEL: null, PDRAG: null, SKETCH: null, suppressClick: false,
+          viewOnly: false, maps: null, map: 'calculix',
           show: 'stress', probe: null, vmOpen: false, hint: '', hintSticky: false,
           screenPicks: [], projCallouts: [], dom: null, setState: null, colCache: new Map()};
 }
@@ -310,7 +325,7 @@ function postPick(p){
 }
 
 function sendPicks(S){
-  if(!S.setState) return;
+  if(!S.setState || S.viewOnly) return;
   try{
     S.setState('picks', {full: S.picks, post: S.picks.map(postPick)});
   }catch(e){ /* not mounted */ }
@@ -441,6 +456,7 @@ function render(S){
     sval[m2] = vn ? (vn[i0] + vn[i1] + vn[i2]) / 3 : -1;
     m2++;
   }
+  const paint = paintOf(S.res);
   const order = Array.from({length: m2}, (_, q) => q);
   order.sort((a, b) => zs[a] - zs[b]);
   const stroke = !S.v.drag, cc = S.colCache;
@@ -448,7 +464,7 @@ function render(S){
     const i = keep[q], t = tris[i], sh = shade[q], sv = sval[q];
     let r, g, b;
     if(sv >= 0){
-      const c = stressColor(sv), lit = 0.45 + 0.55 * sh;
+      const c = paint(sv), lit = 0.45 + 0.55 * sh;
       r = c[0] * lit | 0; g = c[1] * lit | 0; b = c[2] * lit | 0;
     } else {r = 150 * sh + 30 | 0; g = 157 * sh + 30 | 0; b = 174 * sh + 30 | 0}
     const i0 = t[0], i1 = t[1], i2 = t[2];
@@ -484,11 +500,12 @@ function render(S){
   }
   if(showRes && S.probe) drawProbe(S, ctx, P);
 
-  D.title.textContent = showRes ? 'SOLID STRESS MAP — 3D FEA' : '3D SOLID (STEP)';
+  D.title.textContent = !showRes ? '3D SOLID (STEP)' : !S.maps ? 'SOLID STRESS MAP — 3D FEA'
+    : S.map === 'difference' ? 'DIFFERENCE — CADAI MINUS CALCULIX' : MAP_NAME[S.map].toUpperCase() + ' STRESS MAP';
   D.title.className = 'cv3-title' + (showRes ? ' res' : '');
   D.sub.textContent = showRes
     ? (S.res.info.n_elems || 0).toLocaleString() + ' tets · ' + (S.res.info.element || '') +
-      ' · peak ' + fmt(S.res.peak) + ' MPa'
+      (S.res.diff ? ' · largest ' + fmt(S.res.peak, 2) + '% of peak, away from supports and loads' : ' · peak ' + fmt(S.res.peak) + ' MPa')
     : S.tess.tris.length.toLocaleString() + ' triangles · ' +
       fmt(S.tess.mx[0] - S.tess.mn[0]) + ' × ' + fmt(S.tess.mx[1] - S.tess.mn[1]) + ' × ' +
       fmt(S.tess.mx[2] - S.tess.mn[2]) + ' mm';
@@ -633,12 +650,12 @@ function drawProbe(S, ctx, P){
   ctx.moveTo(q[0] + 4, q[1]); ctx.lineTo(q[0] + 11, q[1]);
   ctx.moveTo(q[0], q[1] - 11); ctx.lineTo(q[0], q[1] - 4);
   ctx.moveTo(q[0], q[1] + 4); ctx.lineTo(q[0], q[1] + 11); ctx.stroke();
-  const txt = 'σvm ' + fmt(pr.vm) + ' MPa' + (pr.excl ? ' *' : '');
+  const txt = (S.res.diff ? signed(pr.vm) + '% of peak' : 'σvm ' + fmt(pr.vm) + ' MPa') + (pr.excl ? ' *' : '');
   ctx.font = 'bold 12px sans-serif';
   const w = ctx.measureText(txt).width + 14, bx = Math.min(q[0] + 14, P.W - w - 4), by = Math.max(q[1] - 30, 4);
   ctx.fillStyle = 'rgba(10,12,18,.92)'; ctx.strokeStyle = '#9ca3af'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.rect(bx, by, w, 22); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = rgb(stressColor(pr.vn)); ctx.fillRect(bx, by, 4, 22);
+  ctx.fillStyle = rgb(paintOf(S.res)(pr.vn)); ctx.fillRect(bx, by, 4, 22);
   ctx.fillStyle = '#fff'; ctx.fillText(txt, bx + 9, by + 15);
   ctx.restore();
 }
@@ -661,6 +678,8 @@ function defaultHint(S){
         (SK.lines.length ? '' : ' · or click the first point to close an outline') + ' · Backspace undoes a point · Esc cancels.'
       : 'Line: click points across the face · double-click or Enter ends it · Esc cancels.';
   }
+  if(S.viewOnly)
+    return 'Drag to rotate · right-drag or Shift-drag to pan · scroll to zoom · click the part to compare both programs at that spot.';
   if(S.pickMode === 'off')
     return S.res && S.show === 'stress'
       ? 'Click the part to read the von Mises stress at that spot. Choose Supported or Bears load above to place conditions.'
@@ -907,6 +926,7 @@ function solidClick(S, mx, my){
 function probeAt(S, mx, my){
   const R = S.res, hit = pickAt(S, R, mx, my);
   if(!hit){S.probe = null; render(S); return}
+  if(S.maps){S.probe = {p: hit.p, t: R.tris[hit.ti], w: hit.w}; probeMaps(S); render(S); return}
   const t = R.tris[hit.ti], w = hit.w;
   const vm = w[0] * R.vvm[t[0]] + w[1] * R.vvm[t[1]] + w[2] * R.vvm[t[2]];
   const vn = w[0] * R.vn[t[0]] + w[1] * R.vn[t[1]] + w[2] * R.vn[t[2]];
@@ -919,11 +939,39 @@ function probeAt(S, mx, my){
   render(S);
 }
 
+// The marked spot read from every map, so it stays put when the map changes.
+function probeMaps(S){
+  const pr = S.probe; if(!pr) return;
+  const at = (M, f) => pr.w[0] * M[f][pr.t[0]] + pr.w[1] * M[f][pr.t[1]] + pr.w[2] * M[f][pr.t[2]];
+  const X = S.res.vexcl, M = S.maps;
+  pr.vm = at(M[S.map], 'vvm'); pr.vn = at(M[S.map], 'vn');
+  pr.excl = X && (X[pr.t[0]] || X[pr.t[1]] || X[pr.t[2]]);
+  hint(S, 'At (' + pr.p.map(x => fmt(x)).join(', ') + ') mm: CADAI ' + fmt(at(M.cadai, 'vvm'), 2) + ' MPa · CalculiX ' +
+       fmt(at(M.calculix, 'vvm'), 2) + ' MPa · difference ' + signed(at(M.difference, 'vvm')) + '% of peak' +
+       (pr.excl ? ' · * next to a support/load, not counted in the peak' : ''));
+}
+
+// Show another paint of the same surface. The camera is not touched.
+function showMap(S, k){
+  const old = S.maps[S.map];
+  S.map = k;
+  for(const f of Object.keys(old)) delete S.res[f];
+  Object.assign(S.res, S.maps[k]);
+  S.show = 'stress';
+  if(S.probe) probeMaps(S);
+}
+
 /* ---------------------------------------------------------------- UI */
 
 const HTML = `
 <div class="cv3-bar">
-  <div class="cv3-row">
+  <div class="cv3-row" data-row="map">
+    <div class="cv3-grp"><span class="cv3-lbl">Show</span>
+      <button class="cv3-btn" data-map="calculix">CalculiX</button>
+      <button class="cv3-btn" data-map="cadai">CADAI</button>
+      <button class="cv3-btn" data-map="difference" title="CADAI minus CalculiX, as a share of the peak stress">Difference</button></div>
+  </div>
+  <div class="cv3-row" data-row="place">
     <div class="cv3-grp"><span class="cv3-lbl">Click the part to place</span>
       <button class="cv3-btn on" data-m="off">Off</button>
       <button class="cv3-btn" data-m="fixed">Supported</button>
@@ -953,7 +1001,7 @@ const HTML = `
   <div class="cv3-tip"></div>
   <div class="cv3-vm"></div>
 </div>
-<div class="cv3-legend"><span>von Mises (MPa)</span>
+<div class="cv3-legend"><span data-unit>von Mises (MPa)</span>
   <div style="flex:1;display:flex;flex-direction:column;gap:3px"><div class="cv3-ramp"></div><div class="cv3-ticks"></div></div></div>
 <div class="cv3-list"></div>`;
 
@@ -967,7 +1015,10 @@ function build(S, host, height){
     hint: $('.cv3-hint'), tip: $('.cv3-tip'), vm: $('.cv3-vm'), legend: $('.cv3-legend'),
     ticks: $('.cv3-ticks'), list: $('.cv3-list'), bar: $('.cv3-bar')};
   root.style.height = height + 'px';
-
+  root.classList.toggle('view', S.viewOnly);
+  root.querySelectorAll('[data-map]').forEach(b => b.onclick = () => {
+    if(!S.maps) return;
+    showMap(S, b.dataset.map); syncBar(S); renderVM(S); render(S)});
   root.querySelectorAll('[data-m]').forEach(b => b.onclick = () => {
     S.pickMode = b.dataset.m; S.SEL = null; S.SKETCH = null; hint(S, ''); syncBar(S); render(S); renderList(S)});
   root.querySelectorAll('[data-s]').forEach(b => b.onclick = () => {
@@ -1062,6 +1113,7 @@ function dragMarker(S, e){
 }
 
 function key(S, e){
+  if(S.viewOnly) return;
   if(S.SKETCH){
     const SK = S.SKETCH;
     if(e.key === 'Enter'){e.preventDefault(); finishRegion(S); return}
@@ -1130,7 +1182,8 @@ function syncBar(S){
   r.querySelector('[data-in="pressure"]').style.visibility = pv;
   r.querySelector('[data-row="mpa"]').style.visibility = pv;
   const vmb = r.querySelector('[data-a="vm"]'), shb = r.querySelector('[data-a="shape"]');
-  vmb.disabled = !S.res; vmb.classList.toggle('on', !!(S.res && S.vmOpen));
+  r.querySelectorAll('[data-map]').forEach(b => b.classList.toggle('on', b.dataset.map === S.map));
+  vmb.disabled = !S.res || !!S.res.diff; vmb.classList.toggle('on', !!(S.res && S.vmOpen));
   shb.style.display = S.res ? '' : 'none';
   shb.textContent = S.show === 'stress' ? 'Show part' : 'Show stress';
   S.dom.cv.style.cursor = S.pickMode !== 'off' ? 'crosshair' : 'grab';
@@ -1138,13 +1191,17 @@ function syncBar(S){
   const L = S.dom.legend;
   if(S.res && S.show === 'stress' && S.res.ramp && S.res.ramp.length === 5){
     L.style.display = 'flex';
-    const rp = S.res.ramp;
-    S.dom.ticks.innerHTML = rp.map((x, i) => '<span>' + fmt(x, x < 10 ? 1 : 0) + (i === 4 ? '+' : '') + '</span>').join('');
+    const rp = S.res.ramp, df = !!S.res.diff;
+    L.querySelector('[data-unit]').textContent = df ? 'CADAI − CalculiX (% of peak)' : 'von Mises (MPa)';
+    L.querySelector('.cv3-ramp').classList.toggle('diff', df);
+    if(df) S.dom.ticks.innerHTML = rp.map(x => '<span>' + signed(x, Math.abs(x) % 1 ? 1 : 0) + '</span>').join('');
+    else    S.dom.ticks.innerHTML = rp.map((x, i) => '<span>' + fmt(x, x < 10 ? 1 : 0) + (i === 4 ? '+' : '') + '</span>').join('');
   } else L.style.display = 'none';
 }
 
 function renderList(S){
   const L = S.dom.list;
+  if(S.viewOnly) return;
   if(!S.picks.length){
     L.innerHTML = '<span class="cv3-empty">Nothing placed — the load case decides where it is held and loaded. ' +
                   'Place at least one support and one load to set them yourself.</span>';
@@ -1178,7 +1235,7 @@ function renderList(S){
 
 function renderVM(S){
   const D = S.dom, R = S.res;
-  if(!R || !S.vmOpen){D.vm.style.display = 'none'; return}
+  if(!R || R.diff || !S.vmOpen){D.vm.style.display = 'none'; return}
   D.vm.style.display = 'block';
   const st = R.stats || {};
   const sf = R.sf, sfc = sf == null ? '' : sf >= 2 ? 'cv3-ok' : sf >= 1 ? 'cv3-warn' : 'cv3-bad';
@@ -1264,6 +1321,16 @@ function update(S, data){
     if(data.saved && Array.isArray(data.saved) && !S.picks.length) S.picks = data.saved;
   }
   const r = data.res;
+  S.viewOnly = !!data.viewOnly;
+  if(r && r.maps){
+    if(r.rid === S.resRid) return;
+    S.res = Object.assign(makeSrc(r.v, r.t), {vexcl: r.vexcl});
+    S.tess = S.res;                       // it frames itself; no second mesh
+    S.maps = r.maps; S.resRid = r.rid; S.probe = null;
+    Object.assign(S.res, S.maps[S.map]);
+    S.show = 'stress'; hint(S, '');
+    return;
+  }
   if(r && r.rid !== S.resRid){
     const src = makeSrc(r.v, r.t);
     S.res = Object.assign(src, {vn: r.vn, vvm: r.vvm, vexcl: r.vexcl, callouts: r.callouts || [],

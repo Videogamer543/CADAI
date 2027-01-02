@@ -305,6 +305,38 @@ def compare(model, res, cc):
         "surface_vm_mpa": vm_x}
 
 
+def surface_map(res, cmp_):
+    """CalculiX's surface stress in the fields of a CADAI result, so the same
+    code paints both. ADDED 2027-01-02. Display only.
+
+    Same surface, same excluded zones and the SAME colour scale as CADAI's
+    map (scale_ref_vm and disp_gamma are CADAI's), so one colour is one stress
+    on both. Hot spots come from CalculiX's own field by CADAI's rules."""
+    from .fem3d import _callouts
+    vm = np.asarray(cmp_["surface_vm_mpa"], float) * 1e6
+    use = np.asarray(res["vexcl"]) == 0
+    if not use.any():
+        use = np.ones(len(vm), bool)
+    peak = float(vm[use].max()) or 1.0
+    norm = np.clip(vm / (float(res["scale_ref_vm"]) or 1.0), 0.0, 1.0) \
+        ** float(res["disp_gamma"])
+    spots = _callouts(np.asarray(res["verts"], float),
+                      np.clip(vm / peak, 0.0, 1.0), norm, use,
+                      np.ones(len(vm), bool), vm_pa=vm)
+    return {"vvm": vm.tolist(), "vnorm": np.round(norm, 4).tolist(),
+            "callouts": spots, "peak_vm_pa": peak}
+
+
+def surface_diff(res, cmp_):
+    """(CADAI - CalculiX) at each surface vertex, in % of CalculiX's peak.
+    Not % of the local stress: near zero stress that explodes."""
+    a = np.asarray(res["vvm"], float) / 1e6
+    b = np.asarray(cmp_["surface_vm_mpa"], float)
+    use = np.asarray(res["vexcl"]) == 0
+    peak = b[use].max() if use.any() else b.max()
+    return 100.0 * (a - b) / (peak or 1.0)
+
+
 def run(system, res):
     """The whole comparison. No percentages unless every setup check passes."""
     text = inp_text(system)

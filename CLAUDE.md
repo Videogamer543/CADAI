@@ -21,6 +21,8 @@ before relying on it.
 - `streamlit_app.py` + `components/viewer3d.js/.css` — THE front end going
   forward. Tabs: Stress analysis, Textbook answers, CADAIGPT, How it works.
   The FEA tab is filled LAST because it calls `st.stop()`.
+  The CalculiX map is the same viewer with `viewOnly` and its own `fid`
+  (`ccx:…`); it must never send picks. Both maps use CADAI's colour scale.
 - `app/main.py` + `static/index.html` — older FastAPI site (still runs locally).
 - `src/`, `supabase/`, `vite.config.ts` — abandoned Lovable front end
   (removal list in DEPLOY_STREAMLIT.md). Don't build on it.

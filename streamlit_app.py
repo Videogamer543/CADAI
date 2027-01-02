@@ -79,7 +79,7 @@ if "system" not in _insp.signature(analysis3d.run).parameters or \
     analysis3d = _il.reload(analysis3d)
     textbook = _il.reload(textbook)
 from app import crosscheck  # noqa: E402  ADDED 2026-12-31
-if not hasattr(crosscheck, "needs_download"):       # same stale-module trap
+if not hasattr(crosscheck, "surface_map"):       # same stale-module trap
     crosscheck = _il.reload(crosscheck)
 from app.geometry import extract_polygons  # noqa: E402
 
@@ -652,6 +652,61 @@ def _setup_key(*inputs):
     return json.dumps(inputs, sort_keys=True, default=str)
 
 
+def _map_payload(res, cmp_):
+    """The three maps of the CalculiX viewer: one surface, three paints."""
+    locked = _scale_locked(res)
+    memo = cmp_.setdefault("_maps", {})
+    if locked in memo:
+        return memo[locked]
+    kt = analysis3d.MODE_KT.get(res.get("mode"), 1.0)
+    cx = crosscheck.surface_map(res, cmp_)
+    peak = cx.pop("peak_vm_pa") * kt
+    allow = float(res.get("allowable_pa") or 0)
+    # _res_payload paints CalculiX's numbers exactly as it paints CADAI's.
+    maps = {"calculix": _res_payload(dict(
+                res, **cx, peak_vm=peak,
+                safety_factor=allow / peak if allow and peak else None)),
+            "cadai": _res_payload(res)}
+    d = crosscheck.surface_diff(res, cmp_)
+    worst = float(np.abs(d[np.asarray(res["vexcl"]) == 0]).max(initial=0.0))
+    # Never finer than +-1 %, so a trivial difference stays grey.
+    top = next((x for x in (1, 2, 5, 10, 20, 50) if worst <= x), 100)
+    base = maps["calculix"]
+    out = {"rid": base["rid"] + "|ccx", "v": base["v"], "t": base["t"],
+           "vexcl": base["vexcl"], "maps": {
+               k: {f: v for f, v in m.items()
+                   if f not in ("v", "t", "vexcl", "rid")}
+               for k, m in maps.items()}}
+    out["maps"]["difference"] = {
+        "vn": np.round(np.clip(0.5 + d / (2 * top), 0, 1), 4).tolist(),
+        "vvm": np.round(d, 4).tolist(), "callouts": [], "diff": True,
+        "ramp": [-top, -top / 2, 0, top / 2, top], "peak": worst,
+        "allow": None, "info": base["info"]}
+    memo[locked] = out
+    return out
+
+
+def _calculix_map(res, cmp_):
+    """ADDED 2027-01-02: CalculiX's stress on the part, turned with the mouse
+    like CADAI's. A view only: it cannot place supports or loads."""
+    try:
+        payload = _map_payload(res, cmp_)
+    except Exception as e:
+        st.info(f"The CalculiX stress map could not be drawn ({e}).")
+        return
+    st.markdown("**CalculiX stress map**")
+    # Its own id: viewers are tracked by id, so sharing the part's would make
+    # the two share a camera and the placed supports and loads.
+    VIEWER3D(key=f"ccx3_{res.get('_fid')}",
+             data={"fid": f"ccx:{res.get('_fid')}", "viewOnly": True,
+                   "height": VIEWER_H, "res": payload},
+             height=VIEWER_H + 2)
+    st.caption("Same colour scale as the CADAI map above. Switch between "
+               "**CalculiX**, **CADAI** and **Difference** without losing the "
+               "angle, and click the part to read both programs at that spot. "
+               "Difference is a share of the peak stress.")
+
+
 def _calculix_section(res, setup_now):
     """ADDED 2026-12-31: the "Compare with CalculiX" button and its table."""
     system = res.get("_system")
@@ -733,6 +788,7 @@ def _calculix_section(res, setup_now):
                if kt != 1.0 else "")
             + "**This shows the two solvers agree, not that the setup is "
             "right:** both used the same mesh, supports and loads.")
+        _calculix_map(res, cmp_)
     with st.expander("How the setups were matched"):
         st.dataframe(
             [{"Check (read from CalculiX's own output)": c["name"],
