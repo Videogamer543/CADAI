@@ -1,13 +1,18 @@
 # Deploying the Streamlit version of CADAI
 
 `streamlit_app.py` is now the front end. It calls the solver in `app/` directly,
-so the numbers are the same as the old site's. Pick **one** of the two hosts below.
+so the numbers are the same as the old site's.
 
-| | Streamlit Community Cloud | Google Cloud Run (what you use now) |
+> **Status, 2027-01-02:** the live site is on Streamlit Community Cloud
+> (Option B). The Google Cloud project was deleted, so Option A no longer
+> describes anything running; it is kept in case you want that host again, and
+> would need a new or restored project first.
+
+| | Streamlit Community Cloud | Google Cloud Run (deleted) |
 |---|---|---|
 | Address | `yourname.streamlit.app` (a subdomain you pick) | `cadai-….run.app`, **or your own domain** (e.g. `cadai.app`) |
 | Your own domain | **Not supported** | Yes (domain mapping, below) |
-| Cost | Free | What you pay now (pennies at low traffic, plus min-instances if kept on) |
+| Cost | Free | Pay for use (pennies at low traffic, plus min-instances if kept on) |
 | Power | Shared, memory-limited, sleeps when idle | You choose (2 GiB / 2 CPU recommended) |
 | Big 3D STEP parts | May hit the memory limit | Fine |
 
@@ -16,7 +21,7 @@ Community Cloud only gives `something.streamlit.app`.
 
 ---
 
-## Option A — Cloud Run (recommended; keeps your current setup)
+## Option A — Cloud Run (not in use; needs a Google Cloud project)
 
 The Dockerfile now starts Streamlit instead of uvicorn, so your existing
 push-to-deploy keeps working. In Cloud Shell:

@@ -66,7 +66,7 @@ before relying on it.
   baseline environment.
 - The mesh check runs by itself only when its time estimate fits
   `CADAI_REFINE_BUDGET_S` (10 s); otherwise Results offers a "Check the mesh"
-  button. Measured on one core (like Cloud Run): plate first answer ~6 s and
+  button. Measured on one core (like the old Cloud Run site): plate first answer ~6 s and
   check offered (~7.5 s more); the other three refine within 4–7 s total.
 - Run `python tools/crosscheck_ccx.py` (and `--break-setup`) after touching
   `crosscheck.py` or how `fem3d.py` builds supports or loads. Linux container,
@@ -81,11 +81,12 @@ before relying on it.
 ## Running and deploying
 
 - Streamlit Community Cloud needs Python 3.12 (`triangle` has no 3.14 wheel).
-- Push to `main` → Cloud Build deploys Cloud Run (service `cadai`,
-  us-central1) and Streamlit Cloud redeploys itself.
-- Check a Cloud Run deploy by image tag, not `gcloud builds list`:
-  `gcloud run services describe cadai --region us-central1 --format='value(spec.template.spec.containers[0].image)'`
-  should contain `git rev-parse --short HEAD`.
+- Streamlit Community Cloud is the ONLY live site. Push to `main` → it
+  redeploys itself. There is no build log or status on GitHub: check the site.
+- The Google Cloud project was deleted (found 2027-01-02), so the Cloud Run
+  service and its Cloud Build trigger are gone and the old `run.app` address
+  returns 404. The Dockerfile and DEPLOY_CLOUDRUN.md are kept in case it is
+  wanted again. A Cloud Build check left "queued" on GitHub is from that.
 - The Dockerfile pins Debian 12 (`bookworm`): Debian 13 has no `calculix-ccx`
   package. Never add `calculix-ccx` to `packages.txt`: Streamlit Cloud's Debian
   version is not ours to choose, and a missing package fails the install.

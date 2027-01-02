@@ -1,6 +1,6 @@
 # CADAI
 
-**Live app:** https://cadai-282761536722.us-central1.run.app
+**Live app:** hosted on Streamlit Community Cloud
 
 ## The Problem
 
@@ -30,7 +30,7 @@ The solver on its own, with a fine mesh, was within 1% on all four problems. The
 
 ## Sources
 
-- Tools: Python, Streamlit, scikit-fem, SciPy, gmsh, Triangle and Google Cloud Run
+- Tools: Python, Streamlit, scikit-fem, SciPy, gmsh, Triangle and Streamlit Community Cloud
 - Textbook test cases: Kirsch (plate with a hole), Mc/I (beam bending), Winkler-Bach (curved beam), Lamé (thick-walled pipe)
 - AI tools: Claude (Anthropic), used to help plan the project, write and explain code, and draft this README
 

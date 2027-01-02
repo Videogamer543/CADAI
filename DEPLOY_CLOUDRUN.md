@@ -1,5 +1,8 @@
 # Putting StressViz on Google Cloud Run
 
+> **Not in use (2027-01-02).** The Google Cloud project was deleted; the live
+> site is on Streamlit Community Cloud. Kept in case you want this host again.
+
 The result is a permanent HTTPS address — `https://stressviz-<numbers>.us-central1.run.app`
 — that sleeps when nobody is using it and costs nothing while asleep. Cloud Run
 runs the same `Dockerfile` you already have, so there is no second version of
